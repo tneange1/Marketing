@@ -152,11 +152,3 @@ async def setting(key: str, default: str | None = None) -> str | None:
 async def set_setting(key: str, value: str | None) -> None:
     await save(Setting(key=key, value=value))
 
-
-async def fix_sequences() -> None:
-    """После вставки строк с явными id (импорт) — сдвинуть счётчики, чтобы новые id не совпали."""
-    from sqlalchemy import text
-    async with engine.begin() as conn:
-        for t in ("ssh_keys", "servers", "bedolaga", "ads_profiles", "ads_auto"):
-            await conn.execute(text(f"SELECT setval(pg_get_serial_sequence('{t}', 'id'), "
-                                    f"COALESCE((SELECT MAX(id) FROM {t}), 0) + 1, false)"))

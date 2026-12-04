@@ -1,6 +1,5 @@
-"""Главное меню, ⚙️ Бот: бэкапы, обновление, перенос из vpn-master, куда слать."""
+"""Главное меню, ⚙️ Бот: бэкапы, обновление, куда слать."""
 import asyncio
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,8 +54,7 @@ async def help_(c: CallbackQuery):
                   "<b>🤖 Bedolaga</b> — подключение к вашему боту Bedolaga: у каждого объявления своя рекламная "
                   "кампания, видно регистрации, оплаты и окупаемость. Нужны домен вебхуков и токен Web API; "
                   "SSH к серверу — для тарифов, статистики и обхода бага с созданием кампаний.\n\n"
-                  "<b>⚙️ Бот</b> — бэкап (дамп базы + ключ шифрования), автообновление из git, "
-                  "перенос данных из vpn-master.\n\n"
+                  "<b>⚙️ Бот</b> — бэкап (дамп базы + ключ шифрования) и автообновление из git.\n\n"
                   "Команды: /menu — меню, /cancel — отменить ввод.",
                kb([("⬅️ Назад", "menu")]))
 
@@ -74,7 +72,6 @@ async def bot_menu(c: CallbackQuery):
     ver = f"<code>{h(st.get('commit', '?'))}</code> {h(st.get('subject', ''))}" if st else "updater не запущен"
     await show(c, f"⚙️ <b>Бот</b>\nВерсия: {ver}",
                kb([("💾 Бэкап бота", "bk"), ("🔄 Обновление", "su")],
-                  [("📥 Перенос из vpn-master", "imp", "primary")],
                   [("⬅️ Меню", "menu")]))
 
 
@@ -243,42 +240,6 @@ async def autobackup_loop(bot: Bot) -> None:
                 await bot.send_message(config.OWNER_ID, f"⚠️ Автобэкап не удался: <code>{h(e)}</code>")
             except Exception:  # noqa: BLE001
                 pass
-
-
-# ------------------------------------------------------------------ 📥 перенос из vpn-master
-class Import(StatesGroup):
-    waiting = State()
-
-
-@router.callback_query(F.data == "imp")
-async def imp_menu(c: CallbackQuery, state: FSMContext):
-    await state.set_state(Import.waiting)
-    await show(c, "📥 <b>Перенос из vpn-master</b>\n\n"
-                  "1. В vpn-master: 📣 Telegram Ads → <b>📦 Перенос в Marketing</b> — бот пришлёт файл "
-                  "<code>ads-export-*.json</code>.\n"
-                  "2. Перешли этот файл сюда одним сообщением.\n\n"
-                  "Перенесу профили Ads, автопилоты (с разведкой, пачками и очередью), пресеты ботов, тексты, "
-                  "подключения Bedolaga (с SSH к их серверу), курс TON и ключ Wallet. Что уже есть здесь с теми же "
-                  "номерами — заменю.\n\n⚠️ После переноса выключи автопилоты в vpn-master, чтобы два бота не "
-                  "управляли одними объявлениями.", kb([("✖️ Отмена", "f:x")]))
-
-
-@router.message(Import.waiting, F.document)
-async def imp_file(m: Message, state: FSMContext, bot: Bot):
-    from .. import transfer
-    await state.clear()
-    try:
-        data = json.loads((await bot.download(m.document)).read().decode("utf-8-sig"))
-        res = await transfer.import_(data)
-    except Exception as e:  # noqa: BLE001
-        return await say(m, f"❌ Не перенёс: <code>{h(e)}</code>", kb([("🔁 Ещё раз", "imp"), ("⬅️ Назад", "bot")]))
-    try:
-        await m.delete()  # в файле токены и пароли — не оставляем в чате
-    except Exception:  # noqa: BLE001
-        pass
-    await say(m, "✅ <b>Перенесено</b>\n" + "\n".join(f"• {h(x)}" for x in res) +
-              "\n\nФайл из чата удалил — в нём были токены. Удали его и в vpn-master.",
-              kb([("📣 Telegram Ads", "ads"), ("⬅️ Меню", "menu")]))
 
 
 # ------------------------------------------------------------------ 📬 куда слать

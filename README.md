@@ -16,13 +16,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tneange1/Marketing/main/inst
 
 Спросит токен бота от @BotFather и твой Telegram ID. Дальше — `/start` в боте.
 
-## Перенос из vpn-master
-
-1. В vpn-master: **📣 Telegram Ads → 📦 Перенос в Marketing** — бот пришлёт `ads-export-*.json`.
-2. В Marketing: **⚙️ Бот → 📥 Перенос из vpn-master** — перешли файл.
-
-Переносятся профили Ads, автопилоты (разведка, пачки, очередь), пресеты ботов, тексты, подключения Bedolaga (с SSH), курс TON и ключ Wallet. В файле токены открытым текстом — после переноса удали его.
-
 ## Bedolaga
 
 **🤖 Bedolaga → ➕ Подключить**: домен вебхуков и `WEB_API_DEFAULT_TOKEN`, токен бота (для ссылок `t.me/бот?start=…`), по желанию SSH к серверу бота — для тарифов, статистики кампаний и обхода бага Bedolaga с созданием кампаний.
