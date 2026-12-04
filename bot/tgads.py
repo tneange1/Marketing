@@ -41,7 +41,10 @@ def money(v, cur: str | None) -> str:
     return ("−" if v < 0 else "") + f"{CUR.get(cur or '', '')}{abs(v):,.{p}f}".replace(",", " ")
 
 
-FLOOD_UNTIL: dict[str, float] = {}  # токен → до какого времени Telegram просит не ходить в API
+FLOOD_UNTIL: dict[str, float] = {}
+MIN_GAP = 0.35  # сек между запросами одного токена (~170 в минуту)
+_LAST: dict[str, float] = {}
+_LOCKS: dict = {}  # токен → до какого времени Telegram просит не ходить в API
 
 
 def flood_left(token: str) -> int:
@@ -75,6 +78,14 @@ class Ads:
                     raise
 
     async def _call(self, method: str, *, account: bool = True, **params):
+        import asyncio
+        import time as _t
+        lk = _LOCKS.setdefault(self.token, asyncio.Lock())
+        async with lk:  # не чаще MIN_GAP между запросами одного токена — иначе Telegram даёт FLOOD_WAIT
+            wait = _LAST.get(self.token, 0) + MIN_GAP - _t.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            _LAST[self.token] = _t.time()
         params = {k: v for k, v in params.items() if v is not None}
         if account and self.account_id and "account_id" not in params:
             params["account_id"] = self.account_id
@@ -139,6 +150,12 @@ class Ads:
     async def ads(self, offset: str | None = None, limit: int = 10, target: bool = False):
         return await self.call("getAdsList", offset=offset, limit=limit, return_target=target or None)
 
+    async def ads_by_ids(self, ids: list[int], target: bool = True) -> list[dict]:
+        out = []
+        for i in range(0, len(ids), 50):
+            out += await self.call("getAdsById", ad_ids=[int(x) for x in ids[i:i + 50]], return_target=target or None) or []
+        return out
+
     async def ad(self, ad_id: int, target: bool = True):
         res = await self.call("getAdsById", ad_ids=[int(ad_id)], return_target=target or None)
         if not res:
@@ -194,3 +211,45 @@ class Ads:
 
     async def bot(self, ref: str):
         return await self.call("getTargetBot", account=False, bot_id=ref)
+
+
+class Cached:
+    """Обёртка клиента для автопилота: состояние объявлений одним пакетным запросом на 50 штук,
+    а не по запросу на каждое (иначе сотня разведок = сотни запросов в минуту и FLOOD_WAIT)."""
+
+    def __init__(self, cl: "Ads", ttl: float = 45):
+        self._cl, self._ttl, self._snap, self._t = cl, ttl, {}, 0.0
+
+    def __getattr__(self, n):
+        return getattr(self._cl, n)
+
+    async def prefetch(self, ids) -> None:
+        import time as _t
+        ids = [int(x) for x in ids]
+        if not ids:
+            return
+        res = await self._cl.ads_by_ids(ids)
+        self._snap = {int(a.get("ad_id") or a.get("id") or 0): a for a in res}
+        self._missing = set(ids) - set(self._snap)
+        self._t = _t.time()
+
+    async def ad(self, ad_id: int, target: bool = True):
+        import time as _t
+        i = int(ad_id)
+        if _t.time() - self._t < self._ttl:
+            if i in self._snap:
+                return dict(self._snap[i])
+            if i in getattr(self, "_missing", ()):
+                raise AdsError("AD_NOT_FOUND")
+        return await self._cl.ad(i, target)
+
+    def _drop(self, ad_id) -> None:
+        self._snap.pop(int(ad_id), None)
+
+    async def edit_ad(self, ad_id, **p):
+        self._drop(ad_id)
+        return await self._cl.edit_ad(ad_id, **p)
+
+    async def ad_budget(self, ad_id, *a, **p):
+        self._drop(ad_id)
+        return await self._cl.ad_budget(ad_id, *a, **p)

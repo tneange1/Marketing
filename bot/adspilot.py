@@ -521,6 +521,9 @@ async def dedupe(s: dict, cl) -> str:
     try:
         await sync(s, cl)
     except Exception as e:  # noqa: BLE001
+        if "FLOOD_WAIT" in str(e):
+            _flood_note(s, str(e))
+            return "⏳ Telegram попросил подождать — дубли проверю позже"
         note(s, f"⚠️ синхронизация перед чисткой дублей не удалась: {e}")
     groups: dict[str, list[str]] = {}
     for aid, a in s["ads"].items():
@@ -1731,6 +1734,7 @@ async def ladder(s: dict, cl) -> None:
     за check_min мин не прибавились — назад на прошлую рабочую цену и стоп.
     Держим: стоим на найденной цене; stall_min (30) мин без новых показов — нас перебили, +outbid_step."""
     now = time.time()
+    ups: list[tuple[float, float]] = []
     for aid, a in live(s, "scout"):  # пачки — отдельно, в pack_ladder
         if a.get("ladder_off"):
             continue
@@ -1749,13 +1753,19 @@ async def ladder(s: dict, cl) -> None:
             continue
         a.setdefault("active_since", now)
 
-        async def set_cpm(new: float, why: str) -> bool:
+        async def set_cpm(new: float, why: str, quiet: bool = False) -> bool:
             try:
                 await cl.edit_ad(int(aid), cpm=new)
             except Exception as e:  # noqa: BLE001
-                note(s, f"⚠️ {a['name']}: CPM не сменился — {e}")
+                if "FLOOD_WAIT" in str(e):
+                    _flood_note(s, str(e))
+                else:
+                    note(s, f"⚠️ {a['name']}: CPM не сменился — {e}")
                 return False
-            note(s, f"🪜 {a['name']}: {why} → CPM {cur:g} → {new:g}")
+            if quiet:  # подъём «нет показов» — одной строкой на всех в конце
+                ups.append((cur, new))
+            else:
+                note(s, f"🪜 {a['name']}: {why} → CPM {cur:g} → {new:g}")
             a["cpm"] = new
             return True
 
@@ -1817,8 +1827,12 @@ async def ladder(s: dict, cl) -> None:
             a["ladder_off"] = True
             note(s, f"🪜 {a['name']}: CPM {cur:g} — потолок, показов нет")
             continue
-        await set_cpm(new, f"{dry:.0f} мин без показов")
+        await set_cpm(new, f"{dry:.0f} мин без показов", quiet=True)
         await asyncio.sleep(0.2)
+    if ups:
+        lo, hi = min(x[1] for x in ups), max(x[1] for x in ups)
+        note(s, f"🪜 Разведка: показов пока нет — поднял CPM у {len(ups)} ботов на +{cfg(s, 'cpm_step'):g} "
+                f"(теперь {lo:g}" + (f"–{hi:g}" if hi != lo else "") + ")")
 
 
 async def rotate(s: dict, cl) -> None:
@@ -1972,7 +1986,12 @@ async def loop(bot: Bot) -> None:
                     if not full and not climbing:
                         continue
                     try:
-                        cl = client(await _prof_of(s, k))
+                        from .tgads import Cached, flood_left
+                        raw = client(await _prof_of(s, k))
+                        if flood_left(raw.token) > 30:  # Telegram попросил подождать — вообще не стучимся
+                            continue
+                        cl = Cached(raw)
+                        await cl.prefetch([x for x, a in s["ads"].items() if a.get("state") in ("live", "parked")])
                         n0 = len(s.get("log", []))
                         await ladder(s, cl)
                         lines = [x[1] for x in s["log"][n0:]]
