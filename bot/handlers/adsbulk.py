@@ -559,7 +559,7 @@ async def _bots_screen(event, pid: str, k: str, page: int, note: str | None = No
     if nav:
         rows.append(nav)
     rows.append([("➕ Добавить ботов", f"ads:pba:{pid}:{k}"), ("📄 Из файла", f"ads:pbf:{pid}:{k}")])
-    rows.append([("🔤 Найти арабских", f"ads:pbr:{pid}:{k}")])
+    rows.append([("🔍 Найти бота", f"ads:pbs:{pid}:{k}"), ("🔤 Найти арабских", f"ads:pbr:{pid}:{k}")])
     rows.append([("⬅️ К пресету", f"ads:pv:{pid}:{k}")])
     txt = (f"{note}\n\n" if note else "") + f"✏️ <b>Боты пресета «{h(p['name'])}»</b> — {len(us)}\n" \
           "Нажми на бота — откроется его карточка: статистика автопилота и кнопка «Убрать»."
@@ -795,3 +795,25 @@ async def merge_pick(c: CallbackQuery):
         except Exception as e:  # noqa: BLE001
             return await show(c, f"❌ {h(e)}", kb([("⬅️ Ещё", f"ads:pm:{pid}:{k}")]))
     await _view(c, int(pid), k, note=h(msg))
+
+
+# ---------- 🔍 поиск бота в пресете
+@router.callback_query(F.data.startswith("ads:pbs:"))
+async def preset_bot_search(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await start_form(c, state, "ads_pbs", ctx={"pid": pid, "k": k})
+
+
+@form("ads_pbs", "🔍 Найти бота", [Field("q", "Часть @юзернейма или названия (можно ссылку t.me/…):")])
+async def preset_bot_search_done(event, values, ctx):
+    pid, k = ctx["pid"], ctx["k"]
+    p = await ap.get(k)
+    q = (ap.norm(values["q"]) or values["q"]).strip().lstrip("@").lower()
+    hits = [b for g in p["groups"] for b in g["bots"]
+            if q and (q in b["u"].lower() or q in (b.get("title") or "").lower())]
+    rows = [[(f"@{b['u']}" + (f" · {b['title']}" if b.get("title") else ""))[:60], f"ads:pbc:{pid}:{k}:0:{b['u']}"]
+            for b in hits[:30]]
+    rows = [[tuple(r)] for r in rows]
+    rows.append([("🔍 Искать ещё", f"ads:pbs:{pid}:{k}"), ("⬅️ Боты пресета", f"ads:pb:{pid}:{k}:0")])
+    await say(event, (f"🔍 «{h(values['q'])}»: найдено {len(hits)}" + (" (показаны первые 30)" if len(hits) > 30 else "")
+                      + ("\nНажми на бота — откроется карточка с кнопкой «Убрать»." if hits else "")), kb(*rows))

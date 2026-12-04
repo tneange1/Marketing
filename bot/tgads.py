@@ -1,6 +1,7 @@
 """Telegram Ads API (https://ads.telegram.org/docs/api): https://promoteapi.telegram.org/<method>,
 Authorization: Bearer <token>, ответ {ok, result | error}. Денежные методы — с Idempotency-Key."""
 import json
+import re
 import uuid
 
 import httpx
@@ -40,11 +41,40 @@ def money(v, cur: str | None) -> str:
     return ("−" if v < 0 else "") + f"{CUR.get(cur or '', '')}{abs(v):,.{p}f}".replace(",", " ")
 
 
+FLOOD_UNTIL: dict[str, float] = {}  # токен → до какого времени Telegram просит не ходить в API
+
+
+def flood_left(token: str) -> int:
+    import time as _t
+    return max(0, int(FLOOD_UNTIL.get(token, 0) - _t.time()))
+
+
 class Ads:
     def __init__(self, token: str, account_id: str | None = None, timeout: float = 30):
         self.token, self.account_id, self.timeout = token, account_id, timeout
 
     async def call(self, method: str, *, account: bool = True, **params):
+        """FLOOD_WAIT_N: до N≤30 сек — ждём и повторяем; больше — сразу ошибка, и до конца ожидания
+        к API этого токена не ходим вовсе (иначе Telegram продлевает бан)."""
+        import asyncio
+        import time as _t
+        for attempt in range(2):
+            left = FLOOD_UNTIL.get(self.token, 0) - _t.time()
+            if left > 30:
+                raise AdsError(f"FLOOD_WAIT_{int(left)}")
+            if left > 0:
+                await asyncio.sleep(left + 1)
+            try:
+                return await self._call(method, account=account, **params)
+            except AdsError as e:
+                m = re.match(r"FLOOD_WAIT_(\d+)", str(e.code))
+                if not m:
+                    raise
+                FLOOD_UNTIL[self.token] = _t.time() + int(m.group(1))
+                if int(m.group(1)) > 30 or attempt:
+                    raise
+
+    async def _call(self, method: str, *, account: bool = True, **params):
         params = {k: v for k, v in params.items() if v is not None}
         if account and self.account_id and "account_id" not in params:
             params["account_id"] = self.account_id

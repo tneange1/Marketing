@@ -630,20 +630,25 @@ async def purge_all(s: dict, cl, with_bd: bool = True) -> str:
             camps = {c["start_parameter"]: c for c in (await bd.campaigns(b)).values()}
         except Exception as e:  # noqa: BLE001
             note(s, f"⚠️ Bedolaga недоступен — кампании удалю позже вручную: {e}")
-    held, n_bd, fail = 0, 0, []
+    held, n_bd, fail, n_def = 0, 0, [], 0
     purge = s.setdefault("purge", {})
     for ad in ads:
         aid = str(ad["ad_id"])
         if aid in purge:
             continue
+        deferred = False
         try:
             await hold(cl, aid)
             held += 1
         except Exception as e:  # noqa: BLE001
-            if "NOT_FOUND" not in str(e):
+            if "FLOOD_WAIT" in str(e):  # hold доделаю в purge_tick, когда Telegram отпустит
+                deferred = True
+                _flood_note(s, str(e))
+            elif "NOT_FOUND" not in str(e):
                 fail.append(f"#{aid}: {e}")
                 continue
-        purge[aid] = {"t": time.time(), "name": ad.get("title") or f"#{aid}"}
+        purge[aid] = {"t": time.time(), "name": ad.get("title") or f"#{aid}", **({"need_hold": True} if deferred else {})}
+        n_def += deferred
         if aid in s["ads"]:
             s["ads"][aid].update({"state": "retiring", "retired": time.time(), "why": "удалить всё"})
             if not with_bd:
@@ -662,6 +667,9 @@ async def purge_all(s: dict, cl, with_bd: bool = True) -> str:
     msg = (f"🗑 Удалить всё: {held} объявлений в hold (пауза, деньги на аккаунт), "
            + (f"кампаний Bedolaga удалено {n_bd}. " if with_bd else "кампании Bedolaga не трогал. ") +
            "Из Ads сотрутся сами через 10+ минут.")
+    if n_def:
+        msg += (f"\n⏳ Ещё {n_def} — Telegram попросил подождать (слишком много запросов): поставлю в hold и удалю "
+                "сам, как отпустит.")
     if fail:
         msg += "\n⚠️ Не встали в hold: " + "; ".join(fail[:8])
     note(s, msg)
@@ -671,6 +679,18 @@ async def purge_all(s: dict, cl, with_bd: bool = True) -> str:
 async def purge_tick(s: dict, cl) -> None:
     """Объявления из «удалить всё»: прошло 10+ минут в hold — удаляем."""
     for aid, x in list((s.get("purge") or {}).items()):
+        if x.get("need_hold"):
+            try:
+                await hold(cl, aid)
+                x.pop("need_hold", None)
+                x["t"] = time.time()
+            except Exception as e:  # noqa: BLE001
+                if "FLOOD_WAIT" in str(e):
+                    _flood_note(s, str(e))
+                    return
+                if "NOT_FOUND" in str(e):
+                    s["purge"].pop(aid, None)
+            continue
         if time.time() - x["t"] < 11 * 60:
             continue
         try:
@@ -1241,12 +1261,38 @@ async def retire(s: dict, cl, aid: str, why: str) -> None:
     try:
         refunded = await hold(cl, aid)
     except Exception as e:  # noqa: BLE001
-        note(s, f"⚠️ {a['name']}: не выключилось — {e}")
+        if "FLOOD_WAIT" in str(e):  # Telegram просит подождать — выключу сам, когда отпустит
+            a["retire_later"] = why
+            _flood_note(s, str(e))
+        else:
+            note(s, f"⚠️ {a['name']}: не выключилось — {e}")
         return
+    a.pop("retire_later", None)
     a["state"], a["retired"], a["why"] = "retiring", time.time(), why
     if not refunded:
         a["refund"] = True  # Telegram ещё считает активным — деньги заберу перед удалением
     note(s, f"⏹ {a['name']}: {why}")
+
+
+def _flood_note(s: dict, err: str) -> None:
+    """Одна строка в лог на весь бан, а не по строке на каждое объявление."""
+    m = re.search(r"FLOOD_WAIT_(\d+)", err)
+    sec = int(m.group(1)) if m else 60
+    if time.time() < s.get("_flood_noted", 0):
+        return
+    s["_flood_noted"] = time.time() + sec
+    note(s, f"⏳ Telegram Ads попросил подождать {sec // 60} мин {sec % 60} сек (слишком много запросов). "
+            "Что не успел — доделаю сам, когда отпустит.")
+
+
+async def retry_later(s: dict, cl) -> None:
+    """После FLOOD_WAIT: доделать отложенные выключения и hold из «удалить всё»."""
+    for aid, a in list(s["ads"].items()):
+        if a.get("retire_later") and a.get("state") in ("live", "parked"):
+            await retire(s, cl, aid, a["retire_later"])
+            if a.get("retire_later"):
+                return  # снова флуд — дальше не стучимся
+            await asyncio.sleep(0.5)
 
 
 # ------------------------------------------------------------------ тик
@@ -1860,6 +1906,7 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
         if fresh:
             s["queue"] = list(dict.fromkeys(fresh))
             note(s, f"🌊 В очереди было пусто — добавил {len(s['queue'])} непроверенных ботов пресета")
+    await retry_later(s, cl)
     await collect(s, cl)
     await pack_ladder(s, cl)
     if s.get("mode") == "budget":
