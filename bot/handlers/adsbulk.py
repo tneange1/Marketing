@@ -46,7 +46,8 @@ async def presets(c: CallbackQuery, state: FSMContext):
     allp = await ap.all_()
     rows = [[(f"📦 {p['name']} · {len(p['groups'])} кампаний" + (" · 🚀" if p.get("runs") else ""), f"ads:pv:{pid}:{k}")]
             for k, p in allp.items()]
-    rows += [[("📥 Загрузить пресет", f"ads:pu:{pid}", "success"), ("📄 Пример JSON", f"ads:px:{pid}")],
+    rows += [[("📥 Загрузить пресет", f"ads:pu:{pid}", "success"), ("✍️ Из списка @ботов", f"ads:pnl:{pid}")],
+             [("📄 Пример JSON", f"ads:px:{pid}")],
              [("⬅️ К профилю", f"ads:p:{pid}")]]
     await show(c, "📦 <b>Пресеты таргета</b>\n\nСписок @ботов → бот сам режет его на кампании по 10 штук, у каждой свой "
                   "CPM (по группе: дешёвые / средние / дорогие) и своя ссылка с меткой Bedolaga — видно, какая "
@@ -69,7 +70,8 @@ async def upload(c: CallbackQuery, state: FSMContext):
     pid = int(c.data.split(":")[2])
     await state.set_state(AdsPresetUpload.file)
     await state.update_data(pid=pid)
-    await show(c, "📥 Пришли файл пресета (<b>.xlsx</b> или <b>.json</b>) — или просто список @ботов сообщением.",
+    await show(c, "📥 Пришли файл пресета (<b>.xlsx</b>, <b>.json</b>, <b>.txt</b>) — или список ботов сообщением: "
+                  "<code>@bot @bot1 @bot2 t.me/bot3</code> (через пробел, запятую или с новой строки).",
                kb([("✖️ Отмена", f"ads:pr:{pid}")]))
 
 
@@ -153,7 +155,8 @@ async def _view(event, pid: int, k: str, note: str | None = None):
 @router.callback_query(F.data.startswith("ads:pm:"))
 async def more(c: CallbackQuery):
     _, _, pid, k = c.data.split(":")
-    await show(c, "⋯ <b>Ещё</b>", kb([("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")],
+    await show(c, "⋯ <b>Ещё</b>", kb([("🔗 Слить с другим пресетом", f"ads:mg:{pid}:{k}")],
+                                    [("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")],
                                     [("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger")],
                                     [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]))
 
@@ -699,3 +702,64 @@ async def preset_add_file_got(m: Message, state: FSMContext, bot: Bot):
            + (f"\n⏭ С пометкой пропустил ({len(sk)}): " + ", ".join(sk[:10]) if sk else "")
            + ("\nАвтопилот возьмёт новых в следующие волны." if new else ""))
     await _bots_screen(m, pid, k, 10**6, note=h(msg))
+
+
+# ---------- ✍️ пресет из списка @ботов
+@router.callback_query(F.data.startswith("ads:pnl:"))
+async def new_from_list(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "ads_pnl", ctx={"pid": int(c.data.split(":")[2])})
+
+
+@form("ads_pnl", "✍️ Пресет из списка", [
+    Field("name", "Название пресета:"),
+    Field("bots", "Боты через пробел, запятую или с новой строки — <code>@bot @bot1 @bot2 t.me/bot3</code>:", "raw"),
+])
+async def new_from_list_done(event, values, ctx):
+    try:
+        p = ap.parse_text(values["bots"], values["name"].strip()[:80] or "Пресет")
+    except ValueError as e:
+        return await say(event, f"❌ {h(e)}", kb([("🔁 Ещё раз", f"ads:pnl:{ctx['pid']}")]))
+    k = await ap.new_id()
+    await ap.save(k, p)
+    await _view(event, ctx["pid"], k, note=f"✅ Пресет «{h(p['name'])}»: {sum(len(g['bots']) for g in p['groups'])} ботов")
+
+
+# ---------- 🔗 слияние пресетов (и их автопилотов)
+@router.callback_query(F.data.startswith("ads:mg:"))
+async def merge_pick(c: CallbackQuery):
+    from .. import adspilot as P
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    allp = await ap.all_()
+    if len(parts) == 4:
+        others = [(x, p) for x, p in allp.items() if x != k]
+        if not others:
+            return await show(c, "Других пресетов нет — сливать не с чем.", kb([("⬅️ Ещё", f"ads:pm:{pid}:{k}")]))
+        rows = [[(f"🔗 {p['name']} · {sum(len(g['bots']) for g in p['groups'])} ботов"[:60], f"ads:mg:{pid}:{k}:{x}")]
+                for x, p in others]
+        rows.append([("⬅️ Ещё", f"ads:pm:{pid}:{k}")])
+        return await show(c, f"🔗 <b>Слить с «{h(allp[k]['name'])}»</b>\nКакой пресет влить в этот?", kb(*rows))
+    k2 = parts[4]
+    a_, b_ = allp.get(k), allp.get(k2)
+    if not a_ or not b_:
+        return await show(c, "Пресета нет.", kb([("⬅️ Ещё", f"ads:pm:{pid}:{k}")]))
+    if len(parts) == 5:
+        ua = {x["u"].lower() for g in a_["groups"] for x in g["bots"]}
+        ub = {x["u"].lower() for g in b_["groups"] for x in g["bots"]}
+        sb = await P.load(k2)
+        live = sum(1 for a in (sb or {}).get("ads", {}).values() if a.get("state") in ("live", "parked"))
+        return await show(c, f"🔗 <b>«{h(b_['name'])}» → «{h(a_['name'])}»</b>\n\n"
+                             f"Новых ботов добавится: <b>{len(ub - ua)}</b>\nОбщих: <b>{len(ub & ua)}</b> — у них оставлю то, "
+                             "где больше узнали (пачка, класс, найденная цена).\n"
+                             f"Объявлений и пачек автопилота перенесу: <b>{live}</b> — со статистикой, текстами, очередью "
+                             "и логом. Ничего в Ads не пересоздаётся.\n\n"
+                             f"Пресет «{h(b_['name'])}» после слияния исчезнет. Если на общего бота шли две разведки — "
+                             "лишнюю бот уберёт сам (hold и удаление).",
+                          kb([("🔗 Слить", f"ads:mg:{pid}:{k}:{k2}:y", "primary")], [("✖️ Нет", f"ads:mg:{pid}:{k}")]))
+    await c.answer("Сливаю…")
+    async with P.lock(k), P.lock(k2):
+        try:
+            msg = await P.merge(k, k2)
+        except Exception as e:  # noqa: BLE001
+            return await show(c, f"❌ {h(e)}", kb([("⬅️ Ещё", f"ads:pm:{pid}:{k}")]))
+    await _view(c, int(pid), k, note=h(msg))

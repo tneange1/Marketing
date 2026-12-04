@@ -34,6 +34,13 @@ async def prof(pid) -> db.AdsProfile:
     return p
 
 
+HINTS = {
+    "RETARGETING_DISABLED": "🎯 Аудитории (ретаргетинг по номерам телефонов) для этого аккаунта Ads выключены — "
+                            "это ограничение самого Telegram Ads, бот его не снимет. Остальное работает как обычно.",
+    "ACCOUNT_BUDGET_NOT_ENOUGH": "💸 На аккаунте Ads не хватает TON — пополни бюджет в кабинете.",
+}
+
+
 def guard(back=lambda c: "ads"):
     """Ошибки API → экран с текстом ошибки и «Назад», а не тишина."""
     def deco(fn):
@@ -43,7 +50,9 @@ def guard(back=lambda c: "ads"):
                 return await fn(c, *a, **kw)
             except (AdsError, httpx.HTTPError) as e:
                 msg = str(e) or type(e).__name__
-                await show(c, f"❌ <b>Telegram Ads</b>: <code>{h(msg)}</code>", kb([("⬅️ Назад", back(c))]))
+                hint = next((v for key_, v in HINTS.items() if key_ in msg.upper()), "")
+                await show(c, f"❌ <b>Telegram Ads</b>: <code>{h(msg)}</code>" + (f"\n\n{hint}" if hint else ""),
+                           kb([("⬅️ Назад", back(c))]))
         return wrap
     return deco
 

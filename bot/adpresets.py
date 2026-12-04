@@ -18,7 +18,8 @@ _U = re.compile(r"(?:https?://)?(?:t\.me/|telegram\.me/|@)?([A-Za-z][A-Za-z0-9_]
 
 
 def norm(x) -> str | None:
-    m = _U.match(str(x or "").strip())
+    x = re.sub(r"[?#].*$", "", str(x or "").strip().strip(".,;()[]<>«»\"'"))  # t.me/bot?start=… → t.me/bot
+    m = _U.match(x)
     return m.group(1) if m else None
 
 

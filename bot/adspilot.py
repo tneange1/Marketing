@@ -102,15 +102,13 @@ LABELS = {
 CLS = {"cheap": "💚 бюджетные", "mid": "💛 средние", "exp": "❤️ богатые"}
 MODES = {"full": "🚀 полный", "budget": "💰 бюджетный"}
 
-TEXTS = [  # спокойный тон, без «Telegram», превосходных степеней и восклицаний — так проходит модерация
-    "⚡️ Быстрый VPN прямо в боте: подключение за минуту, ключ приходит сразу после оплаты 🔑",
-    "🎬 YouTube, соцсети и игры без тормозов. VPN со стабильной скоростью — настройка в пару касаний 📲",
-    "😮‍💨 Устали от отключений VPN? Подключите наш — всё настраивается прямо в боте за минуту ✅",
-    "📱💻📺 VPN на телефон, компьютер и телевизор. Один ключ — и всё работает.",
-    "🛡 Современные протоколы и стабильные серверы. Подключите VPN через бота за пару минут 🚀",
-    "🎮 VPN с низким пингом для игр и стримов. Подключение занимает пару минут ⏱",
-    "💳 Выберите тариф, получите ключ и пользуйтесь VPN. Оплата картой в рублях 🇷🇺",
-    "✨ Простой VPN без лишних приложений: ключ и инструкция приходят прямо в бот 📩",
+TEXTS = [  # по правилам Telegram Ads: без брендов, намёков на обход блокировок и превосходных степеней
+    "🔑 VPN прямо в боте: выбираете тариф, оплачиваете — ключ приходит в чат",
+    "📱💻📺 VPN на телефон, компьютер и телевизор. Один ключ на несколько устройств",
+    "🎮 VPN для игр, видео и работы. Подключение в боте за пару минут ⏱",
+    "💳 Выберите тариф, получите ключ и пользуйтесь VPN. Оплата картой в рублях",
+    "✨ VPN без лишних приложений: ключ и инструкция приходят прямо в бот 📩",
+    "🛡 VPN с поддержкой в боте: помогут с настройкой на любом устройстве",
 ]
 
 
@@ -1727,3 +1725,87 @@ async def loop(bot: Bot) -> None:
         except Exception:  # noqa: BLE001
             log.exception("цикл автопилота")
         await asyncio.sleep(TICK)
+
+
+# ------------------------------------------------------------------ 🔗 слияние двух автопилотов
+_BOT_RANK = ("pack", "cls", "found", "scout", "parked")
+
+
+def _richer(a: dict, b: dict) -> dict:
+    """Из двух записей об одном боте — та, где больше узнали (в пачке > с классом > с ценой > в разведке)."""
+    def score(x):
+        return tuple(bool(x.get(f)) for f in _BOT_RANK) + (x.get("views") or 0,)
+    best, other = (a, b) if score(a) >= score(b) else (b, a)
+    return {**other, **best}
+
+
+async def merge(into: str, frm: str) -> str:
+    """Слить пресет и автопилот frm в into: новые боты добавляются, у общих — сохраняется лучшее, объявления,
+    пачки, статистика, тексты и очередь переезжают; frm удаляется. Дубли объявлений потом убирает сверка."""
+    pa, pb = await ap.get(into), await ap.get(frm)
+    if not pa or not pb:
+        raise ValueError("пресета нет")
+    sa, sb = await load(into), await load(frm)
+    if sa and sb and sa.get("bd") and sb.get("bd") and sa["bd"] != sb["bd"]:
+        raise ValueError("у автопилотов разные боты Bedolaga — статистика кампаний не сойдётся, слить нельзя")
+    # пресет: боты и резерв
+    pa["banned"] = list(dict.fromkeys((pa.get("banned") or []) + (pb.get("banned") or [])))
+    bans = {x.lower() for x in pa["banned"]}  # кого убрали в одном — нет и в общем
+    have = {b["u"].lower() for g in pa["groups"] for b in g["bots"]}
+    new_bots = [b["u"] for g in pb["groups"] for b in g["bots"] if b["u"].lower() not in have | bans]
+    common = len({b["u"].lower() for g in pb["groups"] for b in g["bots"]} & have)
+    keep_banned = list(pa["banned"])
+    ap.add_bots(pa, new_bots)
+    pa["banned"] = keep_banned
+    for g in pa["groups"]:
+        g["bots"] = [b for b in g["bots"] if b["u"].lower() not in bans]
+    pa["groups"] = [g for g in pa["groups"] if g["bots"]]
+    used = {b["u"].lower() for g in pa["groups"] for b in g["bots"]}
+    pa["reserve"] = [r for r in (pa.get("reserve") or []) + (pb.get("reserve") or []) if r["u"].lower() not in used]
+    await ap.save(into, pa)
+    moved_ads = 0
+    if sb:
+        if not sa:  # у основного автопилота ещё нет — переносим целиком
+            sb["k"] = into
+            await save(into, sb)
+        else:
+            # тексты: новые id, ссылки объявлений — на новые id
+            seen = {t["text"].strip(): t["id"] for t in sa["texts"]}
+            nid = max([t["id"] for t in sa["texts"]] + [-1]) + 1
+            remap = {}
+            for t in sb.get("texts") or []:
+                tk = t["text"].strip()
+                if tk in seen:
+                    remap[t["id"]] = seen[tk]
+                    continue
+                remap[t["id"]] = nid
+                sa["texts"].append({**t, "id": nid})
+                seen[tk], nid = nid, nid + 1
+            for aid, a in (sb.get("ads") or {}).items():
+                if aid in sa["ads"]:
+                    continue
+                if a.get("text") in remap:
+                    a["text"] = remap[a["text"]]
+                sa["ads"][aid] = a
+                moved_ads += 1
+            for u, b in (sb.get("bots") or {}).items():
+                sa["bots"][u] = _richer(sa["bots"][u], b) if u in sa["bots"] else b
+            busy = {u for a in sa["ads"].values() if a.get("state") in ("live", "parked") for u in a["bots"]}
+            q = list(dict.fromkeys((sa.get("queue") or []) + (sb.get("queue") or [])))
+            sa["queue"] = [u for u in q if u not in busy and not sa["bots"].get(u, {}).get("cls")]
+            sa["wave_ads"] = list(dict.fromkeys((sa.get("wave_ads") or []) + (sb.get("wave_ads") or [])))
+            for k_, v in (sb.get("hist") or {}).items():
+                sa.setdefault("hist", {}).setdefault(k_, v)
+            sa.setdefault("purge", {}).update(sb.get("purge") or {})
+            sa["total_bots"] = (sa.get("total_bots") or 0) + (sb.get("total_bots") or 0) - common
+            sa["checked"] = (sa.get("checked") or 0) + (sb.get("checked") or 0)
+            sa["log"] = sorted((sa.get("log") or []) + (sb.get("log") or []))[-300:]
+            sa["bd"] = sa.get("bd") or sb.get("bd")
+            sa["on"] = bool(sa.get("on") or sb.get("on"))
+            sa["_last_sync"] = 0  # при следующей проверке — сверка с Ads и чистка дублей
+            note(sa, f"🔗 Слит с «{pb['name']}»: новых ботов {len(new_bots)}, общих {common}, объявлений перенесено {moved_ads}")
+            await save(into, sa)
+        await db.set_setting(key(frm), None)
+    await ap.remove(frm)
+    return (f"🔗 «{pb['name']}» → «{pa['name']}»: новых ботов {len(new_bots)}, общих {common}"
+            + (f", объявлений и пачек перенесено {moved_ads}" if sb and sa else "") + ". Второй пресет удалён.")
