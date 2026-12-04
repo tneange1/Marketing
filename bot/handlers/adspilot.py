@@ -79,8 +79,10 @@ async def _view(event, pid: int, k: str, note: str | None = None):
             ("Регистрации", str(sm["regs"]) + (f" · {money(sm['cpr'], cur)}/рег" if sm["cpr"] else "")),
             ("Покупки (Bedolaga)", f"{sm['paid']}" + (f" · {money(sm['cpp'], cur)}/покупку" if sm["cpp"] else "")
              + (f" · доход {sm['revenue']:,.0f} ₽".replace(",", " ") if sm["revenue"] else "")),
-            ("Подбор цены", f"с 0.10: нет показов +0.10 раз в {P.cfg(s, 'every_min'):g} мин (30+ мин — +{P.cfg(s, 'big_step'):g}), "
-                            f"пошли — −0.10, пропали — назад и держим"),
+            ("Разведка", f"с 0.10: нет показов +{P.cfg(s, 'cpm_step'):g} раз в {P.cfg(s, 'every_min'):g} мин; "
+                         f"{P.cfg(s, 'scout_views'):g} пок. — цена найдена"),
+            ("Пачки", f"по {P.cfg(s, 'pack_min'):g} ботов · цена раз в {_dur(P.cfg(s, 'pack_check_min'))}: "
+                      f"нет показов +{P.cfg(s, 'cpm_step'):g}, есть −{P.cfg(s, 'pack_down'):g}"),
             ("Проверка", f"каждые {P.cfg(s, 'interval_min'):g} мин · последняя {_t(s.get('last_tick'))} UTC")]
     if True:
         w = P.wave_info(s)
@@ -292,6 +294,8 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
             return await start_form(c, state, "ap_pbown", ctx={"pid": int(pid), "k": k})
         if what == "d" and v == "own":
             return await start_form(c, state, "ap_dpown", ctx={"pid": int(pid), "k": k, "what": "pack"})
+        if what == "t":
+            return await start_form(c, state, "ap_ptime", ctx={"pid": int(pid), "k": k, "what": v})
         if what == "n" and v == "own":
             return await start_form(c, state, "ap_psize", ctx={"pid": int(pid), "k": k})
         if what == "n":
@@ -322,6 +326,9 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
                   + [(("✅ " if n not in (5, 6, 8, 10) else "") + "✏️ Своё"
                       + (f" ({n:g})" if n not in (5, 6, 8, 10) else ""), f"ap:pbg:{pid}:{k}:n:own")],
                   [(f"🏷 Классы пачек: 💚 до {P.cfg(s, 'b_cheap'):g} · ❤️ от {P.cfg(s, 'b_mid'):g}", f"ap:cls:{pid}:{k}")],
+                  [(f"⏱ Цена пачки: раз в {_dur(P.cfg(s, 'pack_check_min'))}", f"ap:pbg:{pid}:{k}:t:pc"),
+                   (f"🔁 Перепроверка: {_dur(P.cfg(s, 'pack_recheck_h') * 60) if P.cfg(s, 'pack_recheck_h') else 'выкл'}",
+                    f"ap:pbg:{pid}:{k}:t:rc")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
 
@@ -366,6 +373,43 @@ async def classes_done(event, values, ctx):
         P.note(s, f"🏷 Классы: 💚 до {lo:g}, 💛 меньше {hi:g}, ❤️ от {hi:g}" + (f" — пересортировал {moved} ботов" if moved else ""))
         await P.save(ctx["k"], s)
     await say(event, _cls_text(s) + (f"\n\n✅ Пересортировал ботов: {moved}" if moved else ""), back)
+
+
+def _dur(minutes: float) -> str:
+    m = float(minutes)
+    return f"{m / 60:g} ч" if m >= 60 and m % 60 == 0 else f"{m:g} мин"
+
+
+def _parse_dur(txt: str) -> float | None:
+    """«30», «30м», «30 мин» → 30; «2ч», «2 часа», «1.5h» → 90. Возвращает минуты."""
+    import re as _re
+    m = _re.match(r"\s*([\d.,]+)\s*([a-zа-яё]*)", (txt or "").lower())
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", "."))
+    return v * 60 if m.group(2).startswith(("ч", "h")) else v
+
+
+@form("ap_ptime", "⏱ Как часто", [Field("v", "Как часто? Минуты или часы: <code>5</code>, <code>30 мин</code>, "
+                                             "<code>2 ч</code>. Для перепроверки <code>0</code> — выключить.")])
+async def pack_time(event, values, ctx):
+    v = _parse_dur(values["v"])
+    back = kb([("⬅️ Пачка", f"ap:pbg:{ctx['pid']}:{ctx['k']}")])
+    if v is None or (ctx["what"] == "pc" and v < 1):
+        return await say(event, "❌ Не понял. Пример: <code>10</code>, <code>30 мин</code>, <code>2 ч</code>.", back)
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        if ctx["what"] == "pc":
+            s["cfg"]["pack_check_min"] = v
+            msg = f"⏱ Цена пачек — проверка раз в {_dur(v)}: нет показов — CPM +{P.cfg(s, 'cpm_step'):g}, " \
+                  f"пошли — пробую −{P.cfg(s, 'pack_down'):g}, встали после снижения — назад"
+        else:
+            s["cfg"]["pack_recheck_h"] = v / 60
+            msg = (f"🔁 Ботов из пачек перепроверяю раз в {_dur(v)}: подорожал — перейдёт в свой класс" if v
+                   else "🔁 Перепроверка ботов в пачках выключена")
+        P.note(s, msg)
+        await P.save(ctx["k"], s)
+    await say(event, "✅ " + msg, back)
 
 
 @form("ap_psize", "📦 Размер пачки", [Field("v", "Из скольких ботов собирать пачку? (от 2 до 50)", "num")])
@@ -418,35 +462,57 @@ async def pack_topup_done(event, values, ctx):
 
 @router.callback_query(F.data.startswith("ap:ws:"))
 @locked
-async def wave_size(c: CallbackQuery):
+async def wave_size(c: CallbackQuery, state: FSMContext = None):
     parts = c.data.split(":")
     pid, k = parts[2], parts[3]
+    if len(parts) > 4 and parts[4] == "own":
+        return await start_form(c, state, "ap_wave", ctx={"pid": int(pid), "k": k})
     s = await P.load(k)
     if len(parts) > 4:
-        s["cfg"]["wave_size"] = int(parts[4])
-        P.note(s, f"🌊 Волна разведки: {parts[4]} ботов")
-        msg = f"🌊 Волна: {parts[4]} ботов за раз"
         await c.answer("Проверяю волну…")
-        try:
-            cl = client(await prof(int(pid)))
-            d = await P.dedupe(s, cl)  # сначала убрать дубли, потом считать, сколько добрать
-            if s.get("on"):  # больше, чем сейчас идёт — добрать сразу
-                msg = await P.grow_wave(s, cl)
-            msg += "\n" + d
-        except Exception as e:  # noqa: BLE001
-            msg += f"\n⚠️ {h(e)}"
+        msg = await _apply_wave(s, int(pid), int(parts[4]))
         await P.save(k, s)
         return await _view(c, int(pid), k, note=msg)
     cur = int(P.cfg(s, "wave_size"))
-    opts = [5, 10, 15, 20, 30, 50, 100]
+    opts = [5, 10, 15, 20, 30, 50, 75]
     await show(c, "🌊 <b>Сколько ботов проверять за одну волну?</b>\nКаждому — своё объявление с бюджетом "
                   f"{P.cfg(s, 'scout_budget'):g} TON. Следующая волна — когда эта закончится.\n\n"
                   "«💰 На все деньги» — сколько TON на балансе, столько ботов сразу: 100 TON и 100 ботов → все 100; "
                   "50 TON → первые 50, остальные — когда разведка вернёт деньги.",
                kb([((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[:4]],
-                  [((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[4:]],
+                  [((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[4:]]
+                  + [(("✅ " if cur and cur not in opts else "") + "✏️ Своё" + (f" ({cur})" if cur and cur not in opts else ""),
+                      f"ap:ws:{pid}:{k}:own")],
                   [(("✅ " if not cur else "") + "💰 На все деньги", f"ap:ws:{pid}:{k}:0")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+async def _apply_wave(s: dict, pid: int, n: int) -> str:
+    s["cfg"]["wave_size"] = n
+    P.note(s, f"🌊 Волна разведки: {n or 'на все деньги'}")
+    msg = f"🌊 Волна: {n} ботов за раз" if n else "🌊 Волна: на все деньги"
+    try:
+        cl = client(await prof(pid))
+        d = await P.dedupe(s, cl)  # сначала убрать дубли, потом считать, сколько добрать
+        if s.get("on"):  # больше, чем сейчас идёт — добрать сразу
+            msg = await P.grow_wave(s, cl)
+        msg += "\n" + d
+    except Exception as e:  # noqa: BLE001
+        msg += f"\n⚠️ {h(e)}"
+    return msg
+
+
+@form("ap_wave", "🌊 Своя волна", [Field("v", "Сколько ботов в одной волне? (от 1)", "int")])
+async def wave_own(event, values, ctx):
+    n = int(values["v"])
+    back = kb([("⬅️ Автопилот", f"ap:v:{ctx['pid']}:{ctx['k']}")])
+    if n < 1:
+        return await say(event, "❌ Нужно число от 1.", back)
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        msg = await _apply_wave(s, ctx["pid"], n)
+        await P.save(ctx["k"], s)
+    await say(event, "✅ " + msg, back)
 
 
 @router.callback_query(F.data.startswith("ap:rn:"))
@@ -469,19 +535,18 @@ async def del_menu(c: CallbackQuery):
     i = f"{pid}:{k}"
     await show(c, "🗑 <b>Удалить / пересоздать</b>\n\nВсё удаляется через hold: сначала пауза и деньги на аккаунт, "
                   "через 10+ минут объявление стирается из Ads (раньше Telegram не даёт). Кампании Bedolaga — тоже.\n\n"
-                  "Пачку отдельно — в «📊 Пачки» → пачка. Бота отдельно — кнопка ниже.",
-               kb([("🔁 Пересоздать разведку", f"ap:dx:{i}:sr")],
-                  [("🗑 Удалить разведку (все волновые)", f"ap:dx:{i}:sd")],
-                  [("🚫 Убрать бота…", f"ap:bl:{i}"), ("🧹 Убрать дубли", f"ap:dd:{i}")],
-                  [("🔁 Удалить всё и пересоздать", f"ap:rb:{i}")],
+                  "Пачку отдельно — в «📊 Пачки» → пачка. Бота — в «🤖 Боты пресета».",
+               kb([("🧹 Убрать дубли", f"ap:dd:{i}"), ("🔁 Пересоздать разведку", f"ap:dx:{i}:sr")],
+                  [("📉 Удалить статистику", f"ap:dx:{i}:st")],
                   [("💣 Удалить ВСЁ в Ads + Bedolaga", f"ap:dx:{i}:pa", "danger")],
                   [("⬅️ Автопилот", f"ap:v:{i}")]))
 
 
 _DX = {"sr": ("🔁 Пересоздать разведку?", "Текущие объявления разведки — в hold и удаление, их боты — снова в очередь, "
                                            "новая волна запустится сразу (CPM с 0.10)."),
-       "sd": ("🗑 Удалить всю разведку?", "Объявления разведки — в hold и удаление, боты — обратно в очередь, "
-                                          "автопилот — на паузу. Пачки не трогаю."),
+       "st": ("📉 Удалить статистику?", "Обнулю показы, клики, траты, регистрации и доход у всех объявлений, ботов и "
+                                        "текстов автопилота и очищу лог. Объявления, пачки, классы и найденные цены "
+                                        "остаются. Окупаемость начнёт считаться заново."),
        "pa": ("💣 Удалить ВСЁ?", "<b>Все</b> объявления аккаунта Ads — даже которые бот не знает — в hold (пауза, деньги на "
                                  "аккаунт), через 10+ минут удалю. Их кампании в Bedolaga — удалю. Автопилот — на паузу.")}
 
@@ -502,6 +567,8 @@ async def del_do(c: CallbackQuery):
     try:
         if what == "pa":
             msg = await P.purge_all(s, cl)
+        elif what == "st":
+            msg = P.reset_stats(s)
         else:
             msg = await P.drop_scouts(s, cl, what == "sr")
     except Exception as e:  # noqa: BLE001
@@ -589,8 +656,8 @@ async def packs(c: CallbackQuery):
     head = "📊 <b>Пачки</b> — статистика по кампаниям (разведка сюда не входит)\n\n"
     tail = ("\n\n⏳ Ждут пачку: " + ", ".join(f"{P.CLS[c_]} {n}" for c_, n in waiting.items())) if waiting else ""
     btns = [[(f"📦 {a['name']}"[:40], f"ap:c:{pid}:{k}:{aid}")] for aid, a in P.live(s, "pack")][:15]
-    btns.append([("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
-    await show(c, head + ("\n\n".join(lines[:15]) or "Пачек пока нет — бот соберёт, когда наберётся 10 проверенных ботов одного класса.") + tail,
+    btns.append([("🏷 Классы", f"ap:cls:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
+    await show(c, head + ("\n\n".join(lines[:15]) or "Пачек пока нет — бот соберёт, когда наберётся "+f"{P.cfg(s, 'pack_min'):g}"+" проверенных ботов одного класса.") + tail,
                kb(*btns))
 
 
@@ -732,13 +799,17 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
         await P.save(k, s)
     farm, sv, step = P.cfg(s, "farm"), int(P.cfg(s, "scout_views")), P.cfg(s, "cpm_step")
     opts = [1, 50, 100, 200, 400]
+    ton = P.cfg(s, "daily_scout_ton")
+    day = f"{ton:g} TON" if ton else (f"{P.cfg(s, 'daily_scout'):g}% бюджета" if P.cfg(s, "daily_scout") else "без лимита")
     await show(c, "⚙️ <b>Настройки разведки</b>\n\n"
+                  f"Каждому боту — минимум: бюджет {P.MIN_BUDGET:g} TON, CPM {P.MIN_CPM:g}, в день — {day}.\n\n"
                   f"• <b>В пачку после {sv} показов</b> — как только у бота пошли показы и набралось столько, "
                   "цена считается найденной: разведка встаёт в hold, остаток на аккаунт, бот ждёт пачку своего класса. "
                   "(Или раньше — если потратил свой дневной %.)\n"
-                  f"• <b>Шаг CPM: +{step:g}</b> — старт всегда 0.10; нет показов — поднимаю на шаг раз в "
-                  f"{P.cfg(s, 'every_min'):g} мин (полчаса без показов — разово +{P.cfg(s, 'big_step'):g}), "
-                  "показы пошли — цена найдена, дальше не поднимаю.\n"
+                  f"• <b>Шаг CPM: +{step:g}</b> — старт всегда 0.10; нет показов — всем поднимаю на шаг раз в "
+                  f"{P.cfg(s, 'every_min'):g} мин; показы пошли — цена найдена, дальше не поднимаю.\n"
+                  f"• <b>Пачка — из {P.cfg(s, 'pack_min'):g} ботов</b> одного класса: набралось — собираю пачку, "
+                  "остальным цена растёт дальше.\n"
                   f"• <b>Проверка накрутки: {'✅ включена' if farm else '⬜ выключена'}</b> — на "
                   f"{P.cfg(s, 'farm_views'):g}+ показов кликов меньше {P.cfg(s, 'min_ctr'):g}% → бот накручен, "
                   "в пачку не берём (холд на сутки). Выключишь — в пачку пойдут все, у кого были показы.",
@@ -748,6 +819,7 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
                       f"ap:ss:{pid}:{k}:v:own")],
                   [((("✅ " if abs(step - x) < 1e-9 else "") + f"шаг +{x:g}"), f"ap:ss:{pid}:{k}:s:{x}")
                    for x in (0.05, 0.1, 0.5)],
+                  [(f"📅 В день: {day}", f"ap:dp:{pid}:{k}"), (f"📦 Пачка: {P.cfg(s, 'pack_min'):g} ботов", f"ap:pbg:{pid}:{k}")],
                   [(("✅ Проверка накрутки: вкл" if farm else "⬜ Проверка накрутки: выкл"), f"ap:ss:{pid}:{k}:f:x")],
                   [("🔬 Разведка", f"ap:ads:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
@@ -852,6 +924,7 @@ async def _texts(c: CallbackQuery, parts: list[str]):
     if junk:
         rows.append([(f"🗑 Удалить выключенные ⬜ ({len(junk)})", f"ap:td:{pid}:{k}", "danger")])
     rows += [[("🔄 Пересобрать тексты из тарифов", f"ap:tt:{pid}:{k}")],
+             [("🚫 Правила текстов", f"ap:tr:{pid}:{k}")],
              [("➕ Добавить свой текст", f"ap:ta:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, "✍️ <b>Тексты объявлений</b>\n🏆 — сейчас лучше всех приводит людей. ⬜ — выключен "
                   "(не ставится в новые объявления). 💚/💛/❤️ — текст для пачек этого класса "
@@ -1241,3 +1314,37 @@ async def fx_m_done(event, values, ctx):
     from .. import tonrate
     await tonrate.get(force=True)
     await say(event, "✅ Наценка сохранена.", kb([("💱 Курс TON", f"ap:fx:{ctx['pid']}:{ctx['k']}")]))
+
+
+# ---------- 🚫 правила текстов: запрещённые слова (против правил Telegram Ads)
+@router.callback_query(F.data.startswith("ap:tr:"))
+async def text_rules(c: CallbackQuery, state: FSMContext):
+    from .. import adtexts
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    if len(parts) > 4:
+        if parts[4] in ("add", "del"):
+            return await start_form(c, state, "ap_trules", ctx={"pid": int(pid), "k": k, "what": parts[4]})
+        if parts[4] == "def":
+            await db.set_setting("ads_text_rules", None)
+    await adtexts.load_rules()
+    words = adtexts.rules()
+    await show(c, "🚫 <b>Правила текстов</b>\nТекст, где есть хоть одно из этих слов (без учёта регистра), бот не "
+                  "использует и сам выключает — так объявления не отклоняет модерация Telegram Ads (бренды, обход "
+                  "блокировок, «лучший» и т.п.).\n\n" + h(", ".join(words)) +
+                  ("\n\n<i>Свои правила</i>" if adtexts.RULES is not None else "\n\n<i>Правила по умолчанию</i>"),
+               kb([("➕ Добавить слова", f"ap:tr:{pid}:{k}:add"), ("➖ Убрать слова", f"ap:tr:{pid}:{k}:del")],
+                  [("↩️ По умолчанию", f"ap:tr:{pid}:{k}:def")], [("⬅️ Тексты", f"ap:tx:{pid}:{k}")]))
+
+
+@form("ap_trules", "🚫 Правила текстов", [Field("w", "Слова или части слов через запятую (например <code>ютуб, обход</code>):")])
+async def text_rules_done(event, values, ctx):
+    import json
+    from .. import adtexts
+    words = [x.strip().lower() for x in values["w"].split(",") if x.strip()]
+    cur = adtexts.rules()
+    cur = cur + [w for w in words if w not in cur] if ctx["what"] == "add" else [w for w in cur if w not in words]
+    await db.set_setting("ads_text_rules", json.dumps(cur, ensure_ascii=False))
+    await adtexts.load_rules()
+    await say(event, f"✅ Правил: {len(cur)}. Тексты с этими словами выключатся при следующей проверке.",
+              kb([("🚫 Правила текстов", f"ap:tr:{ctx['pid']}:{ctx['k']}"), ("⬅️ Тексты", f"ap:tx:{ctx['pid']}:{ctx['k']}")]))

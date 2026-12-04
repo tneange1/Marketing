@@ -140,8 +140,8 @@ async def ads_profile(c: CallbackQuery):
     await show(c, "", kb(
         [("📋 Объявления", f"ads:l:{i}:0"), ("➕ Новое объявление", f"ads:c:{i}", "success")],
         [("📊 Статистика", f"ads:st:{i}:7"), ("💸 Транзакции", f"ads:tx:{i}")],
-        [("🎯 Аудитории", f"ads:au:{i}"), ("💱 Курс TON", f"ap:fx:{i}:-")],
-        [("🤖 Автопилот (пресеты ботов)", f"ads:pr:{i}", "primary")],
+        [("💱 Курс TON", f"ap:fx:{i}:-")],
+        [("🤖 Автопилот", f"ads:pr:{i}", "primary")],
         [("🔑 Заменить токен", f"ads:tok:{i}"), ("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
         [("⬅️ Профили", "ads")]), card=card)
 

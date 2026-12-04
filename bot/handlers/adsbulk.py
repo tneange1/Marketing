@@ -145,8 +145,9 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     else:
         lines.append("\nАвтопилот ещё не запускали.")
     rows = [[("🤖 Автопилот", f"ap:v:{pid}:{k}", "primary")]]
-    rows.append([(f"✏️ Боты пресета ({sum(len(g['bots']) for g in p['groups'])})", f"ads:pb:{pid}:{k}:0"),
-                 ("⋯ Ещё", f"ads:pm:{pid}:{k}")])  # ботов автопилот проверяет сам при создании
+    rows.append([(f"🤖 Боты пресета ({sum(len(g['bots']) for g in p['groups'])})", f"ads:pb:{pid}:{k}:0"),
+                 ("✏️ Название", f"ap:rn:{pid}:{k}")])
+    rows.append([("⋯ Ещё", f"ads:pm:{pid}:{k}")])
     rows.append([("⬅️ Пресеты", f"ads:pr:{pid}")])
     await show(event, (f"{note}\n\n" if note else "") + "\n".join(lines) +
                "\n\nРазведка по ботам — «🤖 Автопилот → 🔬 Разведка».", kb(*rows))
@@ -552,7 +553,7 @@ async def _bots_screen(event, pid: str, k: str, page: int, note: str | None = No
     per = 30
     page = max(0, min(page, (len(us) - 1) // per if us else 0))
     chunk = us[page * per:(page + 1) * per]
-    rows = [[(f"❌ @{u}"[:32], f"ads:pbx:{pid}:{k}:{page}:{u}") for u in chunk[j:j + 2]] for j in range(0, len(chunk), 2)]
+    rows = [[(f"@{u}"[:32], f"ads:pbc:{pid}:{k}:{page}:{u}") for u in chunk[j:j + 2]] for j in range(0, len(chunk), 2)]
     nav = ([("◀️", f"ads:pb:{pid}:{k}:{page - 1}")] if page else []) + \
           ([("▶️", f"ads:pb:{pid}:{k}:{page + 1}")] if len(us) > (page + 1) * per else [])
     if nav:
@@ -561,7 +562,7 @@ async def _bots_screen(event, pid: str, k: str, page: int, note: str | None = No
     rows.append([("🔤 Найти арабских", f"ads:pbr:{pid}:{k}")])
     rows.append([("⬅️ К пресету", f"ads:pv:{pid}:{k}")])
     txt = (f"{note}\n\n" if note else "") + f"✏️ <b>Боты пресета «{h(p['name'])}»</b> — {len(us)}\n" \
-          "Нажми на бота — уберу его из пресета. Если по нему идёт реклама автопилота — она встанет в hold и удалится."
+          "Нажми на бота — откроется его карточка: статистика автопилота и кнопка «Убрать»."
     await show(event, txt, kb(*rows))
 
 
@@ -587,6 +588,37 @@ async def _drop_everywhere(pid: str, k: str, names: list[str]) -> str:
                 extra += f"\n⚠️ @{u}: {h(e)}"
         await P.save(k, s)
     return f"🗑 Убрал из пресета: {n} — " + ", ".join("@" + u for u in names[:20]) + extra
+
+
+@router.callback_query(F.data.startswith("ads:pbc:"))
+async def preset_bot_card(c: CallbackQuery):
+    from .. import adspilot as P
+    _, _, pid, k, page, u = c.data.split(":", 5)
+    p, s = await ap.get(k), await P.load(k)
+    title = next((b.get("title") for g in p["groups"] for b in g["bots"] if b["u"] == u), None)
+    mau = next((b.get("mau") for g in p["groups"] for b in g["bots"] if b["u"] == u), None)
+    lines = [f"🤖 <b>@{h(u)}</b>" + (f" — {h(title)}" if title else ""), f"https://t.me/{h(u)}"]
+    if mau:
+        lines.append(f"MAU: {mau:,.0f}".replace(",", " "))
+    if s:
+        b = s["bots"].get(u, {})
+        st_ = ("🧊 холд" if b.get("cool_until") else "🚫 выбыл" if b.get("bad", 0) >= 2 else
+               f"📦 в пачке {s['ads'].get(b['pack'], {}).get('name', '')}" if b.get("pack") else
+               P.CLS.get(b.get("cls"), "") + " — ждёт пачку" if b.get("cls") else
+               "🔬 в разведке" if b.get("scout") else "⏳ в очереди" if u in (s.get("queue") or []) else "ещё не проверялся")
+        lines.append(f"\nСтатус: {h(st_)}")
+        if b.get("found"):
+            lines.append(f"Цена, при которой пошли показы: CPM {b['found']:g}")
+        tot = {"views": 0, "clicks": 0, "spent": 0.0, "regs": 0, "paid": 0}
+        for a in s["ads"].values():
+            if a["kind"] == "scout" and a["bots"] == [u]:
+                for f in tot:
+                    tot[f] += a["s"].get(f, 0) or 0
+        if any(tot.values()):
+            lines.append(f"Разведка: 👁 {tot['views']} · 👆 {tot['clicks']} · 💸 {tot['spent']:.2f} · "
+                         f"👤 {tot['regs']} · 💳 {tot['paid']}")
+    await show(c, "\n".join(lines), kb([("🗑 Убрать из пресета", f"ads:pbx:{pid}:{k}:{page}:{u}", "danger")],
+                                        [("⬅️ Боты пресета", f"ads:pb:{pid}:{k}:{page}")]))
 
 
 @router.callback_query(F.data.startswith("ads:pbx:"))

@@ -21,9 +21,28 @@ def _rub(v: float) -> str:
     return f"{v:,}".replace(",", " ")
 
 
+RULES: list[str] | None = None  # свои правила (запрещённые слова) — если заданы в боте, вместо BANNED
+
+
+def rules() -> list[str]:
+    return list(RULES) if RULES is not None else list(BANNED)
+
+
 def _ok(t: str) -> bool:
     low = t.lower()
-    return len(t) <= 160 and not any(b in low for b in BANNED)
+    return len(t) <= 160 and not any(b in low for b in rules())
+
+
+async def load_rules() -> None:
+    """Правила текстов из настроек бота (ads_text_rules — JSON-список слов)."""
+    import json
+    from . import db
+    global RULES
+    raw = await db.setting("ads_text_rules")
+    try:
+        RULES = [str(x).lower() for x in json.loads(raw)] if raw else None
+    except ValueError:
+        RULES = None
 
 
 def _period(days: int) -> str:

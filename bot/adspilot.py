@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import secrets
 import time
 
@@ -34,9 +35,9 @@ TICK = 60
 DEFAULTS = {
     "interval_min": 5, "warmup_h": 24, "pack_warmup_h": 12, "kill_spent": 3.0, "kill_ratio": 2.0,
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
-    "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
+    "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.05, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 2.0, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0.5, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 1, "farm_views": 400, "daily_scout_ton": 0, "scout_spend_pct": 40, "scout_views": 400, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 0, "farm_views": 400, "daily_scout_ton": 0.1, "pack_check_min": 30, "pack_down": 0.05, "pack_recheck_h": 24, "scout_spend_pct": 40, "scout_views": 1, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
@@ -100,7 +101,7 @@ LABELS = {
     "daily_pack": ("Дневной лимит пачек, % бюджета (0 — без)", 0, 100),
 }
 CLS = {"cheap": "💚 бюджетные", "mid": "💛 средние", "exp": "❤️ богатые"}
-MODES = {"full": "🚀 полный", "budget": "💰 бюджетный"}
+MODES = {"full": "🌊 волнами", "budget": "🌊 волнами"}
 
 TEXTS = [  # по правилам Telegram Ads: без брендов, намёков на обход блокировок и превосходных степеней
     "🔑 VPN прямо в боте: выбираете тариф, оплачиваете — ключ приходит в чат",
@@ -135,8 +136,15 @@ async def load(k: str) -> dict | None:
         s["mode"] = "budget"
     if s and s.get("cfg_v", 0) < 5:  # цена бота из разведки не записывалась в волнах — восстановить
         reclassify(s)
+    if s and s.get("cfg_v", 0) < 6:  # разведка по минимуму: 1 показ, шаг +0.05, лимит 0.10/день, без проверки накрутки
+        s["cfg"].update({"scout_views": 1, "cpm_step": 0.05, "farm": 0, "daily_scout_ton": 0.1, "big_step": 0,
+                         "scout_cpm": MIN_CPM, "scout_budget": MIN_BUDGET})
+        for a in s["ads"].values():
+            if a["kind"] == "pack" and a.get("state") == "live":
+                a.pop("locked", None)
+                a["pl_mark"] = 0
     if s:
-        s["cfg_v"] = max(5, s.get("cfg_v", 0))
+        s["cfg_v"] = max(6, s.get("cfg_v", 0))
     return s
 
 
@@ -145,7 +153,7 @@ async def save(k: str, s: dict) -> None:
 
 
 def new_state(pid: int, k: str, bd_id: int | None) -> dict:
-    return {"pid": pid, "k": k, "on": True, "started": time.time(), "cfg_v": 5, "mode": "budget", "bd": bd_id, "cfg": dict(DEFAULTS),
+    return {"pid": pid, "k": k, "on": True, "started": time.time(), "cfg_v": 6, "mode": "budget", "bd": bd_id, "cfg": dict(DEFAULTS),
             "ads": {}, "bots": {}, "texts": [{"id": i, "text": t, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0,
                                                "on": True} for i, t in enumerate(TEXTS)],
             "log": [], "hist": {}, "last_tick": 0, "last_rotate": time.time(), "pool": []}
@@ -220,24 +228,27 @@ def _next_text(s: dict) -> int:
 
 
 async def _on_declined(s: dict, cl, aid: str, a: dict) -> None:
-    """Модерация Telegram отклонила объявление: этот текст выключить, объявлению поставить другой (перепроверка)."""
+    """Модерация отклонила: текст выключить, объявление — в hold и удалить (его статистику не считаем),
+    бота — заново: разведку в начало очереди, пачку соберу заново с другим текстом."""
     a["decl_t"] = a.get("text")
-    a["decl_n"] = a.get("decl_n", 0) + 1
     bad = next((t for t in s["texts"] if t["id"] == a.get("text")), None)
     if bad and bad.get("on", True):
         bad["on"], bad["why"] = False, "отклонён модерацией Telegram"
         note(s, f"🚫 Текст #{bad['id']} отклонён модерацией — выключил: «{bad['text'][:70]}…»")
-    ok = [t for t in s["texts"] if t.get("on", True) and adtexts._ok(t["text"])]
-    if not ok or a["decl_n"] > 3:
-        await retire(s, cl, aid, "отклонено модерацией, подходящих текстов нет")
-        return
-    t = ok[a["decl_n"] % len(ok)]
-    try:
-        await cl.edit_ad(int(aid), text=t["text"])
-        a["text"] = t["id"]
-        note(s, f"✍️ {a['name']}: отклонено модерацией — поставил текст #{t['id']}, ждёт повторной проверки")
-    except Exception as e:  # noqa: BLE001
-        note(s, f"⚠️ {a['name']}: не сменил текст после отказа — {e}")
+    if not [t for t in s["texts"] if t.get("on", True) and adtexts._ok(t["text"])]:
+        note(s, f"⚠️ {a['name']}: отклонено, а других подходящих текстов нет — добавь текст в «✍️ Тексты»")
+    await retire(s, cl, aid, "отклонено модерацией — пересоздаю с другим текстом")
+    a["s"] = {f: 0 for f in ("spent", "views", "clicks", "regs", "paid", "revenue")}  # статистику не учитываем
+    a["declined"] = True
+    for u in a["bots"]:
+        b = s["bots"].setdefault(u, {})
+        b.pop("scout", None)
+        b.pop("pack", None)
+        if a["kind"] == "scout":
+            s["queue"] = [u] + [x for x in s.get("queue") or [] if x != u]
+    s["wave_ads"] = [x for x in s.get("wave_ads") or [] if x != aid]
+    note(s, f"♻️ {a['name']}: отклонено — удаляю, " + ("бот снова в очереди разведки" if a["kind"] == "scout"
+                                                         else "пачку соберу заново с другим текстом"))
 
 
 def _bad_texts_off(s: dict) -> None:
@@ -911,7 +922,10 @@ async def budget_step(s: dict, cl) -> None:
                 note(s, f"✅ @{u} рабочий ({why}) — оставляю крутиться до пачки")
                 await keep_alive(s, cl, aid)
                 continue
-        s["checked"] = s.get("checked", 0) + 1
+        if info.get("recheck"):  # перепроверка бота из пачки — в «проверено» не считаем
+            why += await _recheck_done(s, cl, u, info)
+        else:
+            s["checked"] = s.get("checked", 0) + 1
         await retire(s, cl, aid, "волна: " + why)
     running = [x for x in s.get("wave_ads") or [] if (s["ads"].get(x) or {}).get("state") == "live"]
     if running or not s.get("queue"):
@@ -978,6 +992,104 @@ async def grow_wave(s: dict, cl) -> str:
     msg = f"🌊 Волна {s.get('wave') or 1}: добавил {len(woke) + len(made)} ботов — теперь {len(s['wave_ads'])}"
     note(s, msg)
     return msg
+
+
+async def _recheck_done(s: dict, cl, u: str, info: dict) -> str:
+    """Бот из пачки перепроверен: класс тот же — остаётся; стал другим (или перестал показываться) — из пачки вон."""
+    pid_ = info.pop("recheck", None)
+    pk = s["ads"].get(pid_ or "")
+    if not pk or pk.get("state") != "live" or u not in pk["bots"]:
+        return ""
+    if info.get("bad", 0) < 2 and info.get("cls") == pk.get("cls"):
+        info["pack"] = pid_
+        info.pop("bad", None)
+        return f" · перепроверка: класс тот же, остаётся в {pk['name']}"
+    rest = [x for x in pk["bots"] if x != u]
+    try:
+        if rest:
+            await cl.edit_ad(int(pid_), target={"type": "bots", "bot_ids": ["@" + x for x in rest]})
+            pk["bots"] = rest
+        else:
+            await retire(s, cl, pid_, "в пачке не осталось ботов")
+    except Exception as e:  # noqa: BLE001
+        info["pack"] = pid_
+        return f" · ⚠️ из {pk['name']} не убрал: {e}"
+    info.pop("pack", None)
+    new = CLS.get(info.get("cls"), "выбыл")
+    note(s, f"🔁 @{u}: перепроверка — теперь {new}, убрал из {pk['name']}")
+    return f" · перепроверка: теперь {new}, убрал из {pk['name']}"
+
+
+def queue_rechecks(s: dict) -> int:
+    """Раз в pack_recheck_h — ботов из пачек снова в разведку: не подорожали ли (тогда сменят класс)."""
+    iv = cfg(s, "pack_recheck_h") * 3600
+    if not iv:
+        return 0
+    now, n = time.time(), 0
+    busy = {a["bots"][0] for a in s["ads"].values() if a["kind"] == "scout" and a.get("state") in ("live", "parked")}
+    q = s.setdefault("queue", [])
+    for aid, a in live(s, "pack"):
+        for u in a["bots"]:
+            b = s["bots"].setdefault(u, {})
+            last = b.get("rechk") or b.get("done") or a.get("created", now)
+            if now - last < iv or u in busy or u in q or b.get("recheck"):
+                continue
+            b["rechk"], b["recheck"] = now, aid
+            q.insert(0, u)
+            n += 1
+    if n:
+        note(s, f"🔁 Перепроверка пачек: {n} ботов снова в разведку")
+    return n
+
+
+async def pack_ladder(s: dict, cl) -> None:
+    """Цена пачки, раз в pack_check_min: показов не прибавилось — CPM +шаг; прибавились — пробую −pack_down;
+    после снижения показы встали — назад на прошлую цену и пару проверок не трогаю."""
+    now, iv = time.time(), cfg(s, "pack_check_min") * 60
+    for aid, a in live(s, "pack"):
+        if now - a.get("pl_mark", 0) < iv:
+            continue
+        try:
+            info = await cl.ad(int(aid))
+        except Exception:  # noqa: BLE001
+            continue
+        a["pl_mark"] = now
+        views, cur = int(info.get("views") or 0), float(info.get("cpm") or a["cpm"])
+        lim, today = float(info.get("daily_budget_limit") or 0), float(info.get("daily_spent_budget") or 0)
+        if info.get("is_paused") or info.get("status") != "active" or float(info.get("remaining_budget") or 0) <= 0 \
+                or (lim and today >= lim * 0.98):
+            a["pl_views"] = views  # стоит не из-за цены — не трогаем
+            continue
+        if "pl_views" not in a:
+            a["pl_views"], a["pl_good"] = views, cur
+            continue
+        grew, a["pl_views"] = views > a["pl_views"], views
+
+        async def set_(new: float, why: str) -> bool:
+            try:
+                await cl.edit_ad(int(aid), cpm=new)
+            except Exception as e:  # noqa: BLE001
+                note(s, f"⚠️ {a['name']}: CPM не сменился — {e}")
+                return False
+            note(s, f"🪜 {a['name']}: {why} → CPM {cur:g} → {new:g}")
+            a["cpm"] = new
+            return True
+        if grew:
+            a["pl_good"] = cur
+            if now < a.get("pl_hold", 0):
+                continue
+            new = round(max(MIN_CPM, cur - cfg(s, "pack_down")), 2)
+            if new < cur and await set_(new, "показы идут, пробую дешевле"):
+                a["pl_last"] = "down"
+            continue
+        good = a.get("pl_good") or cur
+        if a.get("pl_last") == "down" and good > cur:
+            if await set_(good, "после снижения показы встали — назад"):
+                a["pl_last"], a["pl_hold"] = "back", now + 3 * iv
+            continue
+        new = round(min(cfg(s, "cpm_max"), cur + cfg(s, "cpm_step")), 2)
+        if new > cur and await set_(new, f"{iv / 60:g} мин без новых показов"):
+            a["pl_last"] = "up"
 
 
 async def tariff_texts(s: dict) -> str:
@@ -1103,6 +1215,13 @@ async def collect(s: dict, cl) -> None:
                "paid": int(bst.get("paid") if bst.get("paid") is not None else a["s"].get("paid") or 0),
                "revenue": float(bst.get("revenue") if bst.get("revenue") is not None else a["s"].get("revenue") or 0),
                "rate": float(bst.get("rate") or a["s"].get("rate") or 0)}
+        base = a.get("base") or {}  # после «Удалить статистику» считаем от этой отметки
+        if base:
+            for f in ("spent", "views", "clicks"):
+                new[f] = max(0, new[f] - base.get(f, 0))
+            for f in ("regs", "paid", "revenue"):
+                if bst.get(f) is not None:
+                    new[f] = max(0, new[f] - base.get(f, 0))
         old = a["s"]
         for t in s["texts"]:  # вклад текущего текста
             if t["id"] == a.get("text"):
@@ -1115,6 +1234,14 @@ async def collect(s: dict, cl) -> None:
         stl = str(a["status"] or "").lower()
         if ("declin" in stl or "reject" in stl) and a.get("state") == "live" and a.get("decl_t") != a.get("text"):
             await _on_declined(s, cl, aid, a)
+        elif a.get("state") == "live" and info.get("cpm") is not None and a.get("cpm") \
+                and abs(float(info["cpm"]) - float(a["cpm"])) > 0.004:
+            # CPM поменяли руками в кабинете — возвращаю цену автопилота
+            try:
+                await cl.edit_ad(int(aid), cpm=float(a["cpm"]))
+                note(s, f"↩️ {a['name']}: в Ads стоял CPM {float(info['cpm']):g} — вернул {float(a['cpm']):g}")
+            except Exception as e:  # noqa: BLE001
+                note(s, f"⚠️ {a['name']}: CPM {float(info['cpm']):g} не вернул — {e}")
         prev = a.get("remaining")
         a["remaining"] = float(info.get("remaining_budget") or 0)
         if a["kind"] == "pack" and prev is not None and a["remaining"] > prev + 0.05:
@@ -1347,7 +1474,10 @@ async def decide(s: dict, cl) -> None:
         while len(us) >= size or (len(us) >= pmin and (waited or not scouting)):  # строго 10 (pack_min) — меньше не собираем
             part, us = us[:size], us[size:]
             cpm = _cpm(part)
-            n = sum(1 for a in s["ads"].values() if a["kind"] == "pack") + 1
+            nums = [int(m_.group(1)) for a in s["ads"].values() if a["kind"] == "pack"
+                    for m_ in [re.search(r"#(\d+)", a.get("name") or "")]
+                    if m_ and (a.get("cls") == c or (a.get("name") or "").startswith(CLS[c]))]
+            n = max(nums, default=0) + 1  # своя нумерация у каждого класса: 💚 #1, #2…; ❤️ #1, #2…
             await _money()
             if per_pack is None:  # деньги — поровну на пачки этого прохода (не больше pack_budget, не меньше 1)
                 planned = sum(max(1, math.ceil(len(x) / size)) for x in pool.values() if len(x) >= pmin) or 1
@@ -1473,9 +1603,7 @@ async def ladder(s: dict, cl) -> None:
     за check_min мин не прибавились — назад на прошлую рабочую цену и стоп.
     Держим: стоим на найденной цене; stall_min (30) мин без новых показов — нас перебили, +outbid_step."""
     now = time.time()
-    for aid, a in live(s):
-        if a["kind"] != "scout" and not a.get("ladder"):
-            continue
+    for aid, a in live(s, "scout"):  # пачки — отдельно, в pack_ladder
         if a.get("ladder_off"):
             continue
         try:
@@ -1552,7 +1680,8 @@ async def ladder(s: dict, cl) -> None:
             continue
         dry = (now - a["dry_since"]) / 60
         step = cfg(s, "cpm_step")
-        if dry >= cfg(s, "big_after_min") and (now - a.get("big_mark", a["dry_since"])) / 60 >= cfg(s, "big_after_min"):
+        if cfg(s, "big_step") and dry >= cfg(s, "big_after_min") \
+                and (now - a.get("big_mark", a["dry_since"])) / 60 >= cfg(s, "big_after_min"):
             step, a["big_mark"] = cfg(s, "big_step"), now  # каждые 30 мин без показов — один большой шаг +0.50
         new = round(min(cfg(s, "cpm_max"), cur + step), 2)
         a["ladder_i"] = i + 1
@@ -1626,7 +1755,19 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
                 s.setdefault("queue", []).append(u)
             note(s, f"🧊 @{u}: холд закончился — снова в разведку")
     s["mode"] = "budget"
+    await adtexts.load_rules()
+    if s.get("bd") and time.time() - s.get("_tt_ts", 0) > 6 * 3600:  # тексты из тарифов Bedolaga — раз в 6 ч
+        s["_tt_ts"] = time.time()
+        try:
+            await tariff_texts(s)
+        except Exception as e:  # noqa: BLE001
+            if not s.get("_tt_err"):
+                note(s, f"⚠️ Тексты из тарифов Bedolaga не собрал: {e} (нужен SSH к серверу бота — 🤖 Bedolaga)")
+            s["_tt_err"] = str(e)[:100]
+        else:
+            s.pop("_tt_err", None)
     _bad_texts_off(s)
+    queue_rechecks(s)
     if not s.get("queue") and not s.get("wave_ads"):  # очередь пуста — добрать непроверенных ботов пресета
         p = await ap.get(s["k"]) or {}
         busy = {u for a_ in s["ads"].values() if a_.get("state") in ("live", "parked") for u in a_["bots"]}
@@ -1636,6 +1777,7 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
             s["queue"] = list(dict.fromkeys(fresh))
             note(s, f"🌊 В очереди было пусто — добавил {len(s['queue'])} непроверенных ботов пресета")
     await collect(s, cl)
+    await pack_ladder(s, cl)
     if s.get("mode") == "budget":
         await budget_step(s, cl)
     await decide(s, cl)
@@ -1809,3 +1951,19 @@ async def merge(into: str, frm: str) -> str:
     await ap.remove(frm)
     return (f"🔗 «{pb['name']}» → «{pa['name']}»: новых ботов {len(new_bots)}, общих {common}"
             + (f", объявлений и пачек перенесено {moved_ads}" if sb and sa else "") + ". Второй пресет удалён.")
+
+
+def reset_stats(s: dict) -> str:
+    """Обнулить статистику (показы/клики/траты/регистрации/доход). Объявления, классы и цены остаются."""
+    z = {f: 0 for f in ("spent", "views", "clicks", "regs", "paid", "revenue")}
+    for a in s["ads"].values():
+        a["base"] = {**(a.get("base") or {}), **{f: (a.get("base") or {}).get(f, 0) + (a["s"].get(f) or 0) for f in z}}
+        a["s"] = dict(z)
+    for t in s.get("texts") or []:
+        t.update(z)
+    for b in s.get("bots", {}).values():
+        for f in ("spent", "views", "clicks", "regs"):
+            b.pop(f, None)
+    s["hist"], s["log"] = {}, []
+    note(s, "📉 Статистика обнулена — считаю заново")
+    return "📉 Статистика обнулена: объявления, пачки и найденные цены на месте, цифры — с нуля."
