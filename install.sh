@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Установка Marketing: bash <(curl -fsSL https://raw.githubusercontent.com/tneange1/marketing/main/install.sh)
+# Установка Marketing: bash <(curl -fsSL https://raw.githubusercontent.com/tneange1/Marketing/main/install.sh)
 set -euo pipefail
 DIR=/opt/marketing
 [ "$(id -u)" = 0 ] || { echo "Запусти от root"; exit 1; }
@@ -7,7 +7,7 @@ command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq cur
 command -v git >/dev/null || { apt-get update -qq && apt-get install -y -qq git; }
 command -v docker >/dev/null || curl -fsSL https://get.docker.com | sh
 
-if [ -d "$DIR/.git" ]; then git -C "$DIR" pull --ff-only; else git clone https://github.com/tneange1/marketing "$DIR"; fi
+if [ -d "$DIR/.git" ]; then git -C "$DIR" pull --ff-only; else git clone https://github.com/tneange1/Marketing "$DIR"; fi
 cd "$DIR"
 
 if [ ! -f .env ]; then

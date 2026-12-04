@@ -11,7 +11,7 @@
 ## Установка
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/tneange1/marketing/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/tneange1/Marketing/main/install.sh)
 ```
 
 Спросит токен бота от @BotFather и твой Telegram ID. Дальше — `/start` в боте.
