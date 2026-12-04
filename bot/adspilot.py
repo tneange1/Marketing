@@ -37,7 +37,7 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.05, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 2.0, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 0, "farm_views": 400, "daily_scout_ton": 0.1, "pack_check_min": 30, "pack_down": 0.05, "pack_recheck_h": 24, "scout_spend_pct": 40, "scout_views": 1, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 0, "farm_views": 1000, "daily_scout_ton": 0.1, "pack_check_min": 30, "pack_down": 0.05, "pack_recheck_h": 24, "farm_clicks": 0, "pack_farm_h": 6, "pack_farm_views": 1000, "rescout_h": 24, "scout_spend_pct": 40, "scout_views": 1, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
@@ -388,6 +388,13 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool, budget: float
         if aid:
             s["bots"].setdefault(x["u"], {}).update({"scout": aid})
             made.append(aid)
+            if s["bots"][x["u"]].get("farm_check"):  # проверка на накрутку — нужно много показов: без дневного лимита
+                s["ads"][aid]["farm_check"] = True
+                try:
+                    await cl.edit_ad(int(aid), daily_budget_limit=None)
+                    s["ads"][aid]["daily"] = None
+                except Exception:  # noqa: BLE001
+                    pass
         await asyncio.sleep(0.3)
     note(s, f"🔬 Разведка: создано объявлений — {len(made)}")
     return made
@@ -463,6 +470,8 @@ async def sync(s: dict, cl) -> str:
     for ad in ads:
         aid = str(ad["ad_id"])
         seen.add(aid)
+        if aid in (s.get("purge") or {}):  # уже на удалении («удалить всё») — не подхватываем
+            continue
         t = ad.get("target") or {}
         bots = [x.get("username") for x in t.get("bots") or [] if x.get("username")]
         ours = [mine[u.lower()] for u in bots if u.lower() in mine]
@@ -582,19 +591,27 @@ async def wipe(s: dict, cl) -> dict:
                     n_bd += 1
                 except Exception:  # noqa: BLE001
                     pass
-    fresh = new_state(s["pid"], s["k"], s.get("bd"))
-    for f in ("url", "uname", "mode", "texts", "start_values", "afk", "_texts_done"):
-        if s.get(f) is not None:
-            fresh[f] = s[f]
-    fresh["cfg"] = dict(s.get("cfg") or {})
-    # старые объявления остаются в списке «на удаление», чтобы автопилот их доудалил
-    fresh["ads"] = {aid: a for aid, a in s["ads"].items() if a.get("state") == "retiring"}
-    fresh["log"] = (s.get("log") or [])[-30:]
+    fresh = fresh_from(s)
     note(fresh, f"🗑 Всё удалено: объявлений {len(fresh['ads'])} (сотрутся из Ads через 10+ мин), кампаний Bedolaga {n_bd}")
     return fresh
 
 
-async def purge_all(s: dict, cl) -> str:
+def fresh_from(s: dict) -> dict:
+    """Чистый автопилот с теми же настройками и текстами: статистика, боты, пачки — с нуля.
+    Объявления «на удаление» и список «удалить всё» переезжают, чтобы их доудалить."""
+    fresh = new_state(s["pid"], s["k"], s.get("bd"))
+    for f in ("url", "uname", "mode", "texts", "start_values", "afk", "_texts_done", "purge"):
+        if s.get(f) is not None:
+            fresh[f] = s[f]
+    for t in fresh["texts"]:
+        t.update({f: 0 for f in ("spent", "views", "clicks", "regs", "paid", "revenue")})
+    fresh["cfg"] = dict(s.get("cfg") or {})
+    fresh["ads"] = {aid: a for aid, a in s["ads"].items() if a.get("state") == "retiring"}
+    fresh["log"] = (s.get("log") or [])[-30:]
+    return fresh
+
+
+async def purge_all(s: dict, cl, with_bd: bool = True) -> str:
     """Удалить ВСЕ объявления аккаунта Ads (и незнакомые боту) + их кампании Bedolaga.
     Сначала hold: деньги назад, пауза. Удаление — само через 10+ минут (раньше Telegram не даёт)."""
     import re
@@ -606,7 +623,7 @@ async def purge_all(s: dict, cl) -> str:
         off = r.get("next_offset")
         if not off or not r.get("ads"):
             break
-    b = await db.get(db.Bedolaga, s["bd"]) if s.get("bd") else None
+    b = await db.get(db.Bedolaga, s["bd"]) if s.get("bd") and with_bd else None
     camps = {}
     if b:
         try:
@@ -629,6 +646,8 @@ async def purge_all(s: dict, cl) -> str:
         purge[aid] = {"t": time.time(), "name": ad.get("title") or f"#{aid}"}
         if aid in s["ads"]:
             s["ads"][aid].update({"state": "retiring", "retired": time.time(), "why": "удалить всё"})
+            if not with_bd:
+                s["ads"][aid]["camp_deleted"] = True  # кампанию в Bedolaga оставляем
         m = re.search(r"[?&]start=([\w-]+)", ad.get("promote_url") or "")
         c = camps.get(m.group(1)) if m else None
         if c and b:
@@ -640,8 +659,9 @@ async def purge_all(s: dict, cl) -> str:
             except Exception:  # noqa: BLE001
                 pass
         await asyncio.sleep(0.2)
-    msg = (f"🗑 Удалить всё: {held} объявлений в hold (пауза, деньги на аккаунт), кампаний Bedolaga удалено {n_bd}. "
-           f"Из Ads сотрутся сами через 10+ минут.")
+    msg = (f"🗑 Удалить всё: {held} объявлений в hold (пауза, деньги на аккаунт), "
+           + (f"кампаний Bedolaga удалено {n_bd}. " if with_bd else "кампании Bedolaga не трогал. ") +
+           "Из Ads сотрутся сами через 10+ минут.")
     if fail:
         msg += "\n⚠️ Не встали в hold: " + "; ".join(fail[:8])
     note(s, msg)
@@ -903,7 +923,8 @@ async def budget_step(s: dict, cl) -> None:
         info = s["bots"].setdefault(u, {})
         info.update({"found": a.get("found"), "ecpm": _ecpm(st), "regs": st["regs"], "spent": st["spent"],
                      "views": st["views"], "clicks": st["clicks"], "done": now})
-        farm = _farm(s, st)
+        farm = _farm(s, st, force=bool(a.get("farm_check")))
+        info.pop("farm_check", None)
         bad = farm or _verdict(s, st, avg)
         if farm:
             info["cool_until"] = now + cfg(s, "cool_h") * 3600  # накрутка — в холд, потом перепроверим
@@ -1039,6 +1060,62 @@ def queue_rechecks(s: dict) -> int:
             n += 1
     if n:
         note(s, f"🔁 Перепроверка пачек: {n} ботов снова в разведку")
+    return n
+
+
+def pack_farm_check(s: dict) -> int:
+    """Раз в pack_farm_h смотрю каждую пачку: за это время pack_farm_views+ показов и переходов не больше
+    farm_clicks — кто-то из ботов накручивает. Её ботов — на проверку разведкой (до farm_views показов);
+    накрученный уходит из пачки, пачка работает дальше без него."""
+    iv = cfg(s, "pack_farm_h") * 3600
+    if not iv:
+        return 0
+    now, n = time.time(), 0
+    q = s.setdefault("queue", [])
+    busy = {a["bots"][0] for a in s["ads"].values() if a["kind"] == "scout" and a.get("state") in ("live", "parked")}
+    for aid, a in live(s, "pack"):
+        mark = a.setdefault("pf", {"t": now, "v": a["s"].get("views", 0), "c": a["s"].get("clicks", 0)})
+        if now - mark["t"] < iv:
+            continue
+        dv, dc = a["s"].get("views", 0) - mark["v"], a["s"].get("clicks", 0) - mark["c"]
+        a["pf"] = {"t": now, "v": a["s"].get("views", 0), "c": a["s"].get("clicks", 0)}
+        if dv < cfg(s, "pack_farm_views") or dc > cfg(s, "farm_clicks"):
+            continue
+        took = []
+        for u in a["bots"]:
+            b = s["bots"].setdefault(u, {})
+            if u in busy or u in q or b.get("recheck"):
+                continue
+            b.update({"recheck": aid, "farm_check": True, "rechk": now})
+            q.insert(0, u)
+            took.append(u)
+        if took:
+            n += len(took)
+            note(s, f"🕵️ {a['name']}: за {iv / 3600:g} ч 👁 {dv}, переходов {dc} — похоже, кто-то накручивает. "
+                    f"Проверяю ботов по одному ({len(took)}), накрученного уберу из пачки")
+    return n
+
+
+def queue_rescout(s: dict) -> int:
+    """Разведка прошла всех — раз в rescout_h проверяю заново тех, кто не в пачке: вдруг поменялась цена
+    (бот перейдёт в другой класс) или начали показываться выбывшие."""
+    iv = cfg(s, "rescout_h") * 3600
+    if not iv or s.get("queue") or any(s["ads"].get(x, {}).get("state") == "live" for x in s.get("wave_ads") or []):
+        return 0
+    now, n = time.time(), 0
+    busy = {u for a in s["ads"].values() if a.get("state") in ("live", "parked") for u in a["bots"]}
+    for u, b in s["bots"].items():
+        if b.get("pack") or b.get("removed") or b.get("cool_until") or b.get("bad", 0) >= 9 or u in busy:
+            continue
+        if not b.get("done") or now - b["done"] < iv:
+            continue
+        b.pop("bad", None)
+        b.pop("cls", None)  # пока перепроверяется — в пачку не берём; цену (found) помню
+        b["done"] = now
+        s.setdefault("queue", []).append(u)
+        n += 1
+    if n:
+        note(s, f"🔁 Повторная разведка: {n} ботов — проверю, не поменялась ли цена")
     return n
 
 
@@ -1285,17 +1362,22 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
     return None
 
 
-def _farm(s: dict, st: dict) -> str | None:
-    """Накрутка: показов достаточно, а кликов почти нет — живых людей там нет."""
-    v, ctr = st.get("views") or 0, cfg(s, "min_ctr")
-    if cfg(s, "farm") and ctr and v >= cfg(s, "farm_views") and (st.get("clicks") or 0) * 100 / v < ctr:
-        return f"похоже на накрутку: 👁 {v}, кликов {st.get('clicks') or 0} ({(st.get('clicks') or 0) * 100 / v:.2f}% < {ctr:g}%)"
+def _farm(s: dict, st: dict, force: bool = False) -> str | None:
+    """Накрутка: набралось farm_views показов, а переходов не больше farm_clicks — живых людей там нет."""
+    v, c = st.get("views") or 0, st.get("clicks") or 0
+    if (force or cfg(s, "farm")) and v >= cfg(s, "farm_views") and c <= cfg(s, "farm_clicks"):
+        return f"похоже на накрутку: 👁 {v}, переходов {c}"
     return None
 
 
 def scout_ready(s: dict, a: dict) -> str | None:
     """Разведке хватит: цена найдена и показов достаточно — или потрачен лимит разведки (40% бюджета)."""
     st = a["s"]
+    if a.get("farm_check"):  # проверка на накрутку: ждём farm_views показов (или кончился бюджет)
+        bud = a.get("budget") or cfg(s, "scout_budget")
+        if st["views"] >= cfg(s, "farm_views") or (bud and st["spent"] >= bud * 0.95):
+            return "farm"
+        return None
     if a.get("found") and st["views"] >= cfg(s, "scout_views"):
         return "views"
     bud, pct = a.get("budget") or cfg(s, "scout_budget"), daily_pct(s, a) or 100
@@ -1768,6 +1850,8 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
             s.pop("_tt_err", None)
     _bad_texts_off(s)
     queue_rechecks(s)
+    pack_farm_check(s)
+    queue_rescout(s)
     if not s.get("queue") and not s.get("wave_ads"):  # очередь пуста — добрать непроверенных ботов пресета
         p = await ap.get(s["k"]) or {}
         busy = {u for a_ in s["ads"].values() if a_.get("state") in ("live", "parked") for u in a_["bots"]}

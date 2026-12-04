@@ -269,17 +269,22 @@ async def rebuild(c: CallbackQuery):
     cl = client(await prof(int(pid)))
     s = await P.wipe(s, cl)
     if parts[4] == "y":
-        v = s.get("start_values") or {"mode": s.get("mode") or "budget", "budget": P.cfg(s, "scout_budget"),
-                                      "cpm": P.cfg(s, "scout_cpm"), "bd": str(s.get("bd") or "url"), "url": s.get("url")}
-        v = {x: y for x, y in v.items() if x not in ("preset", "warmup")}  # пресет и разведку — как настроены сейчас
-        v["mode"] = s.get("mode") or v.get("mode")
-        p = await ap.get(k)
-        bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]]
-        await _launch(s, cl, v, bots)
+        await _relaunch(s, cl, k)
     else:
         s["on"] = False
     await P.save(k, s)
     await _view(c, int(pid), k, note="\n".join(x[1] for x in s["log"][-10:]))
+
+
+async def _relaunch(s: dict, cl, k: str) -> None:
+    """Запуск заново с текущими настройками (волна, лимиты, классы — как сейчас стоят)."""
+    v = s.get("start_values") or {"budget": P.cfg(s, "scout_budget"), "bd": str(s.get("bd") or "url"), "url": s.get("url")}
+    v = {x: y for x, y in v.items() if x not in ("preset", "warmup", "wave", "daily", "afk")}
+    v["mode"] = "budget"
+    p = await ap.get(k)
+    bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]
+            if b["u"].lower() not in {x.lower() for x in p.get("banned") or []}]
+    await _launch(s, cl, v, bots)
 
 
 @router.callback_query(F.data.startswith("ap:pbg:"))
@@ -326,6 +331,8 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
                   + [(("✅ " if n not in (5, 6, 8, 10) else "") + "✏️ Своё"
                       + (f" ({n:g})" if n not in (5, 6, 8, 10) else ""), f"ap:pbg:{pid}:{k}:n:own")],
                   [(f"🏷 Классы пачек: 💚 до {P.cfg(s, 'b_cheap'):g} · ❤️ от {P.cfg(s, 'b_mid'):g}", f"ap:cls:{pid}:{k}")],
+                  [(f"🕵️ Накрутка в пачках: раз в {_dur(P.cfg(s, 'pack_farm_h') * 60) if P.cfg(s, 'pack_farm_h') else 'выкл'}"
+                    f" · {P.cfg(s, 'pack_farm_views'):g}+ пок.", f"ap:pbg:{pid}:{k}:t:pf")],
                   [(f"⏱ Цена пачки: раз в {_dur(P.cfg(s, 'pack_check_min'))}", f"ap:pbg:{pid}:{k}:t:pc"),
                    (f"🔁 Перепроверка: {_dur(P.cfg(s, 'pack_recheck_h') * 60) if P.cfg(s, 'pack_recheck_h') else 'выкл'}",
                     f"ap:pbg:{pid}:{k}:t:rc")],
@@ -391,15 +398,24 @@ def _parse_dur(txt: str) -> float | None:
 
 
 @form("ap_ptime", "⏱ Как часто", [Field("v", "Как часто? Минуты или часы: <code>5</code>, <code>30 мин</code>, "
-                                             "<code>2 ч</code>. Для перепроверки <code>0</code> — выключить.")])
+                                             "<code>2 ч</code>. <code>0</code> — выключить (кроме цены пачки).")])
 async def pack_time(event, values, ctx):
     v = _parse_dur(values["v"])
-    back = kb([("⬅️ Пачка", f"ap:pbg:{ctx['pid']}:{ctx['k']}")])
+    back = kb([("⬅️ Настройки разведки", f"ap:ss:{ctx['pid']}:{ctx['k']}")] if ctx["what"] == "rs" else
+              [("⬅️ Пачка", f"ap:pbg:{ctx['pid']}:{ctx['k']}")])
     if v is None or (ctx["what"] == "pc" and v < 1):
         return await say(event, "❌ Не понял. Пример: <code>10</code>, <code>30 мин</code>, <code>2 ч</code>.", back)
     async with P.lock(ctx["k"]):
         s = await P.load(ctx["k"])
-        if ctx["what"] == "pc":
+        if ctx["what"] == "rs":
+            s["cfg"]["rescout_h"] = v / 60
+            msg = (f"🔁 Повторная разведка раз в {_dur(v)} (тех, кто не в пачке)" if v else "🔁 Повторная разведка выключена")
+        elif ctx["what"] == "pf":
+            s["cfg"]["pack_farm_h"] = v / 60
+            msg = (f"🕵️ Пачки на накрутку — раз в {_dur(v)}: за это время {P.cfg(s, 'pack_farm_views'):g}+ показов и "
+                   f"переходов ≤{P.cfg(s, 'farm_clicks'):g} — проверяю её ботов по одному" if v
+                   else "🕵️ Проверка пачек на накрутку выключена")
+        elif ctx["what"] == "pc":
             s["cfg"]["pack_check_min"] = v
             msg = f"⏱ Цена пачек — проверка раз в {_dur(v)}: нет показов — CPM +{P.cfg(s, 'cpm_step'):g}, " \
                   f"пошли — пробую −{P.cfg(s, 'pack_down'):g}, встали после снижения — назад"
@@ -407,6 +423,25 @@ async def pack_time(event, values, ctx):
             s["cfg"]["pack_recheck_h"] = v / 60
             msg = (f"🔁 Ботов из пачек перепроверяю раз в {_dur(v)}: подорожал — перейдёт в свой класс" if v
                    else "🔁 Перепроверка ботов в пачках выключена")
+        P.note(s, msg)
+        await P.save(ctx["k"], s)
+    await say(event, "✅ " + msg, back)
+
+
+@form("ap_farm", "🕵️ Правило накрутки", [
+    Field("views", "Сколько показов набрать, чтобы судить? (например <code>1000</code>)", "int"),
+    Field("clicks", "Переходов не больше скольких — значит накрутка? (например <code>0</code>)", "int"),
+])
+async def farm_rule(event, values, ctx):
+    back = kb([("⬅️ Настройки разведки", f"ap:ss:{ctx['pid']}:{ctx['k']}")])
+    v, c_ = int(values["views"]), int(values["clicks"])
+    if v < 1 or c_ < 0:
+        return await say(event, "❌ Показов — от 1, переходов — от 0.", back)
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        s["cfg"]["farm_views"] = s["cfg"]["pack_farm_views"] = v
+        s["cfg"]["farm_clicks"] = c_
+        msg = f"🕵️ Накрутка: {v} показов и переходов не больше {c_}"
         P.note(s, msg)
         await P.save(ctx["k"], s)
     await say(event, "✅ " + msg, back)
@@ -538,7 +573,9 @@ async def del_menu(c: CallbackQuery):
                   "Пачку отдельно — в «📊 Пачки» → пачка. Бота — в «🤖 Боты пресета».",
                kb([("🧹 Убрать дубли", f"ap:dd:{i}"), ("🔁 Пересоздать разведку", f"ap:dx:{i}:sr")],
                   [("📉 Удалить статистику", f"ap:dx:{i}:st")],
-                  [("💣 Удалить ВСЁ в Ads + Bedolaga", f"ap:dx:{i}:pa", "danger")],
+                  [("🗑 Удалить всё в Ads (без Bedolaga)", f"ap:dx:{i}:pn", "danger")],
+                  [("💣 Удалить всё в Ads + Bedolaga", f"ap:dx:{i}:pa", "danger")],
+                  [("🔁 Удалить всё в Ads + Bedolaga и пересоздать", f"ap:dx:{i}:pr", "danger")],
                   [("⬅️ Автопилот", f"ap:v:{i}")]))
 
 
@@ -547,6 +584,12 @@ _DX = {"sr": ("🔁 Пересоздать разведку?", "Текущие �
        "st": ("📉 Удалить статистику?", "Обнулю показы, клики, траты, регистрации и доход у всех объявлений, ботов и "
                                         "текстов автопилота и очищу лог. Объявления, пачки, классы и найденные цены "
                                         "остаются. Окупаемость начнёт считаться заново."),
+       "pn": ("🗑 Удалить всё в Ads?", "<b>Все</b> объявления аккаунта Ads — даже которые бот не знает — в hold (пауза, "
+                                        "деньги на аккаунт), через 10+ минут удалю. Кампании в Bedolaga <b>оставлю</b> "
+                                        "со статистикой. Автопилот — на паузу."),
+       "pr": ("🔁 Удалить всё и начать заново?", "<b>Все</b> объявления аккаунта Ads — в hold и удаление, их кампании в "
+                                                "Bedolaga — удалю, статистику автопилота — с нуля. Потом сразу запущу "
+                                                "разведку заново по текущим настройкам: найдёт цены и соберёт пачки."),
        "pa": ("💣 Удалить ВСЁ?", "<b>Все</b> объявления аккаунта Ads — даже которые бот не знает — в hold (пауза, деньги на "
                                  "аккаунт), через 10+ минут удалю. Их кампании в Bedolaga — удалю. Автопилот — на паузу.")}
 
@@ -565,8 +608,13 @@ async def del_do(c: CallbackQuery):
     await show(c, "⏳ Ставлю в hold…", None)
     cl = client(await prof(int(pid)))
     try:
-        if what == "pa":
-            msg = await P.purge_all(s, cl)
+        if what in ("pa", "pn"):
+            msg = await P.purge_all(s, cl, with_bd=what == "pa")
+        elif what == "pr":
+            msg = await P.purge_all(s, cl, with_bd=True)
+            s = P.fresh_from(s)
+            await _relaunch(s, cl, k)
+            msg += "\n🔁 Разведка запущена заново: " + (s["log"][-1][1] if s.get("log") else "")
         elif what == "st":
             msg = P.reset_stats(s)
         else:
@@ -787,6 +835,8 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
         what, v = parts[4], parts[5]
         if what == "v" and v == "own":
             return await start_form(c, state, "ap_sviews", ctx={"pid": int(pid), "k": k})
+        if what == "fr":
+            return await start_form(c, state, "ap_farm", ctx={"pid": int(pid), "k": k})
         if what == "f":
             s["cfg"]["farm"] = 0 if P.cfg(s, "farm") else 1
             P.note(s, "🕵️ Проверка накрутки по кликам: " + ("включена" if s["cfg"]["farm"] else "выключена"))
@@ -810,9 +860,13 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
                   f"{P.cfg(s, 'every_min'):g} мин; показы пошли — цена найдена, дальше не поднимаю.\n"
                   f"• <b>Пачка — из {P.cfg(s, 'pack_min'):g} ботов</b> одного класса: набралось — собираю пачку, "
                   "остальным цена растёт дальше.\n"
-                  f"• <b>Проверка накрутки: {'✅ включена' if farm else '⬜ выключена'}</b> — на "
-                  f"{P.cfg(s, 'farm_views'):g}+ показов кликов меньше {P.cfg(s, 'min_ctr'):g}% → бот накручен, "
-                  "в пачку не берём (холд на сутки). Выключишь — в пачку пойдут все, у кого были показы.",
+                  f"• <b>Повторная разведка: {(_dur(P.cfg(s, 'rescout_h') * 60) if P.cfg(s, 'rescout_h') else 'выкл')}</b> — "
+                  "когда разведка прошла всех, раз в этот срок проверяю заново тех, кто не в пачке: поменялась цена — "
+                  "бот уйдёт в пачку нового класса.\n"
+                  f"• <b>Накрутка: {P.cfg(s, 'farm_views'):g} показов и переходов не больше {P.cfg(s, 'farm_clicks'):g}</b>. "
+                  "Этим правилом проверяю ботов из подозрительных пачек (всегда); в обычной разведке — "
+                  f"{'✅ тоже' if farm else '⬜ нет'} (там бот выходит после первых показов, правилу не на чем сработать).\n\n"
+                  "<i>Разведка только узнаёт цену бота и тратит минимум — доход приносят пачки.</i>",
                kb([((("✅ " if sv == x else "") + f"{x} пок."), f"ap:ss:{pid}:{k}:v:{x}") for x in opts[:3]],
                   [((("✅ " if sv == x else "") + f"{x} пок."), f"ap:ss:{pid}:{k}:v:{x}") for x in opts[3:]]
                   + [(("✅ " if sv not in opts else "") + "✏️ Своё" + (f" ({sv})" if sv not in opts else ""),
@@ -820,7 +874,10 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
                   [((("✅ " if abs(step - x) < 1e-9 else "") + f"шаг +{x:g}"), f"ap:ss:{pid}:{k}:s:{x}")
                    for x in (0.05, 0.1, 0.5)],
                   [(f"📅 В день: {day}", f"ap:dp:{pid}:{k}"), (f"📦 Пачка: {P.cfg(s, 'pack_min'):g} ботов", f"ap:pbg:{pid}:{k}")],
-                  [(("✅ Проверка накрутки: вкл" if farm else "⬜ Проверка накрутки: выкл"), f"ap:ss:{pid}:{k}:f:x")],
+                  [(f"🔁 Повторная разведка: {(_dur(P.cfg(s, 'rescout_h') * 60) if P.cfg(s, 'rescout_h') else 'выкл')}",
+                    f"ap:pbg:{pid}:{k}:t:rs")],
+                  [(f"🕵️ Накрутка: {P.cfg(s, 'farm_views'):g} пок. / ≤{P.cfg(s, 'farm_clicks'):g} перех.", f"ap:ss:{pid}:{k}:fr:x"),
+                   (("✅ В разведке" if farm else "⬜ В разведке"), f"ap:ss:{pid}:{k}:f:x")],
                   [("🔬 Разведка", f"ap:ads:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
 
