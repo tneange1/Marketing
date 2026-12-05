@@ -81,6 +81,9 @@ async def ads_home(c: CallbackQuery, state: FSMContext):
             a = await asyncio.wait_for(client(p).me(), 10)
             return f"{money(a.get('remaining_budget'), a.get('currency'))} · {a.get('title', '')}"
         except Exception as e:  # noqa: BLE001
+            m = re.search(r"FLOOD_WAIT_(\d+)", str(e))
+            if m:
+                return f"⏳ пауза Telegram ещё {int(m.group(1)) // 60 + 1} мин"
             return f"❌ {str(e)[:40]}"
     bals = await asyncio.gather(*(bal(p) for p in profiles))
     rows = [(p.name, b) for p, b in zip(profiles, bals)]
@@ -122,10 +125,17 @@ async def ads_profile(c: CallbackQuery):
     try:
         a = await asyncio.wait_for(client(p).me(), 15)
     except Exception as e:  # noqa: BLE001 — токен перевыпущен/сбой Telegram: профиль всё равно открываем
+        m = re.search(r"FLOOD_WAIT_(\d+)", str(e))
+        if m:  # токен в порядке — Telegram временно ограничил частоту запросов
+            sec = int(m.group(1))
+            return await show(c, f"👤 <b>{h(p.name)}</b>\n\n⏳ Telegram Ads попросил подождать "
+                                 f"<b>{sec // 60} мин {sec % 60} сек</b> — слишком много запросов к API.\n\n"
+                                 "Токен в порядке, менять его не нужно. Пока ждём, бот к Ads не обращается "
+                                 "(иначе Telegram продлевает ожидание); всё отложенное автопилот доделает сам.",
+                              kb([("🔄 Ещё раз", f"ads:p:{i}"), ("⬅️ Профили", "ads")]))
         return await show(c, f"👤 <b>{h(p.name)}</b>\n\n❌ Telegram Ads не отвечает на этот токен:\n<code>{h(str(e)[:300])}</code>\n\n"
                              "Если токен перевыпущен — замени его. Если профиль больше не нужен — удали.",
-                          kb([("🔑 Заменить токен", f"ads:tok:{i}")],
-                             [("🔑 Заменить токен", f"ads:tok:{i}"), ("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
+                          kb([("🔑 Заменить токен", f"ads:tok:{i}"), ("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
                              [("🔄 Ещё раз", f"ads:p:{i}"), ("⬅️ Профили", "ads")]))
     cur = a.get("currency")
     card = Card(f"👤 {p.name}", [
