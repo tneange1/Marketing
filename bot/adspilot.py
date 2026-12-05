@@ -37,7 +37,7 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.05, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 2.0, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 0, "farm_views": 1000, "daily_scout_ton": 0.1, "pack_check_min": 30, "pack_down": 0.05, "pack_recheck_h": 24, "farm_clicks": 0, "pack_farm_h": 6, "pack_farm_views": 1000, "rescout_h": 24, "scout_spend_pct": 40, "scout_views": 1, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 0, "farm_views": 1000, "daily_scout_ton": 0.1, "pack_check_min": 30, "pack_down": 0.05, "pack_recheck_h": 24, "farm_clicks": 0, "pack_autotop": 0, "pack_farm_h": 6, "pack_farm_views": 1000, "rescout_h": 24, "scout_spend_pct": 40, "scout_views": 1, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
@@ -207,14 +207,15 @@ def best_text(s: dict, cls: str | None = None) -> int:
         on = own or [t for t in on if not t.get("cls")] or on
 
     def score(t):
-        if t.get("revenue") and t["spent"]:
-            return (4, t["revenue"] / t["spent"])
-        if t.get("paid") and t["spent"]:
-            return (3, t["paid"] / t["spent"])
-        if t["regs"] and t["spent"]:
-            return (2, t["regs"] / t["spent"])
-        if t["views"] >= 1000:
-            return (1, t["clicks"] / t["views"])
+        sp, v = t.get("spent") or 0, t.get("views") or 0
+        if t.get("revenue") and sp:
+            return (4, t["revenue"] / sp)
+        if t.get("paid") and sp:
+            return (3, t["paid"] / sp)
+        if t.get("regs") and sp:
+            return (2, t["regs"] / sp)
+        if v >= 1000:
+            return (1, (t.get("clicks") or 0) / v)
         return (0, 0)
     return max(on, key=score)["id"] if on else 0
 
@@ -895,6 +896,12 @@ def _cls_by_found(s: dict, found: float) -> str:
     return "cheap" if found <= cfg(s, "b_cheap") + 1e-9 else "mid" if found < cfg(s, "b_mid") - 1e-9 else "exp"
 
 
+def class_budget(s: dict, c: str) -> float:
+    """Бюджет новой пачки для класса: свой (pack_budget_cheap/mid/exp), иначе общий pack_budget."""
+    v = s["cfg"].get(f"pack_budget_{c}")
+    return max(MIN_BUDGET, float(v if v else cfg(s, "pack_budget")))
+
+
 def reclassify(s: dict) -> int:
     """Новые границы классов: проверенные боты, которые ждут пачку, — по своей найденной цене в новый класс."""
     n = 0
@@ -1351,7 +1358,7 @@ async def collect(s: dict, cl) -> None:
         old = a["s"]
         for t in s["texts"]:  # вклад текущего текста
             if t["id"] == a.get("text"):
-                t["spent"] += max(0.0, new["spent"] - old.get("spent", 0))
+                t["spent"] = t.get("spent", 0) + max(0.0, new["spent"] - old.get("spent", 0))
                 for f in ("views", "clicks", "regs", "paid"):
                     t[f] = t.get(f, 0) + max(0, new[f] - old.get(f, 0))
                 t["revenue"] = t.get("revenue", 0) + max(0.0, new["revenue"] - old.get("revenue", 0))
@@ -1557,7 +1564,7 @@ async def decide(s: dict, cl) -> None:
     scouting = bool([1 for _, a in live(s, "scout") if s["bots"].get(a["bots"][0], {}).get("cls") is None])
     if budget_mode:
         scouting = bool(s.get("queue")) or any((s["ads"].get(x) or {}).get("state") == "live" for x in s.get("wave_ads") or [])
-    money, per_pack = None, None
+    money = None
     size, pmin = int(cfg(s, "pack_size")), max(1, int(cfg(s, "pack_min")))
 
     async def _money():
@@ -1610,19 +1617,17 @@ async def decide(s: dict, cl) -> None:
                     if m_ and (a.get("cls") == c or (a.get("name") or "").startswith(CLS[c]))]
             n = max(nums, default=0) + 1  # своя нумерация у каждого класса: 💚 #1, #2…; ❤️ #1, #2…
             await _money()
-            if per_pack is None:  # деньги — поровну на пачки этого прохода (не больше pack_budget, не меньше 1)
-                planned = sum(max(1, math.ceil(len(x) / size)) for x in pool.values() if len(x) >= pmin) or 1
-                per_pack = max(MIN_BUDGET, min(cfg(s, "pack_budget"), math.floor(money / planned * 100) / 100))
-                if budget_mode and scouting:  # волны ещё идут — деньги в первую очередь им; пачке минимум,
-                    per_pack = MIN_BUDGET     # окупится — автопилот пополнит её сам
-            pb = per_pack if money >= per_pack else 0
-            if not pb:
-                note(s, f"💸 На пачку {CLS[c]} #{n} не хватило денег ({money:g}) — создаю без бюджета, пополни её сам")
+            want = class_budget(s, c)  # свой бюджет у каждого класса (💚/💛/❤️), иначе общий
+            pb = want if money >= want else (math.floor(money * 100) / 100 if money >= MIN_BUDGET else 0)
+            if pb < want:
+                note(s, f"💸 На пачку {CLS[c]} #{n} нужно {want:g}, свободно {money:g} — "
+                        + (f"даю {pb:g}, доложу, когда появятся деньги" if pb else "создаю без бюджета, доложу позже"))
             money -= pb
             aid = await _create(s, cl, f"{CLS[c]} #{n}", part, cpm, pb, "pack", best_text(s, c), s.get("uname"))
             if not aid:
                 break
             s["ads"][aid]["cls"] = c
+            s["ads"][aid]["want"] = want
             # пачка держит цену своих ботов; 30 мин без новых показов — поднимает (перебивают)
             s["ads"][aid].update({"ladder": True, "locked": True, "found": s["ads"][aid]["cpm"]})
             note(s, f"📦 Пачка {CLS[c]} #{n} (своя кампания в Bedolaga): {len(part)}/{size} ботов, CPM {cpm:g} — "
@@ -1630,7 +1635,37 @@ async def decide(s: dict, cl) -> None:
             await _moved(part, aid)
     # 3б. окупающиеся пачки — бюджет в первую очередь
     rate = (s.get("rate") or {}).get("rub")
-    if cfg(s, "topup") and rate:
+    # 3а. автопополнение по классу: бюджет пачки кончается (меньше 20%) — докинуть до бюджета её класса
+    for aid, a in live(s, "pack"):
+        want = class_budget(s, a.get("cls") or "cheap")
+        rest = a.get("remaining") or 0
+        short = a.get("want") and (a.get("budget") or 0) < a["want"] - 0.01  # при создании дали меньше нужного
+        if short:
+            await _money()
+            amt = round(min(a["want"] - (a.get("budget") or 0), money), 2)
+        elif cfg(s, "pack_autotop") and rest < max(0.2 * want, 0.05):
+            await _money()
+            amt = round(min(want - rest, money), 2)
+        else:
+            continue
+        if True:
+            if amt < MIN_BUDGET:
+                if not a.get("_topup_warned"):
+                    note(s, f"💸 {a['name']}: нужно пополнить, а свободно {money:g} TON — пополню, когда появятся")
+                    a["_topup_warned"] = True
+                continue
+            try:
+                await cl.ad_budget(int(aid), amt, True)
+            except Exception as e:  # noqa: BLE001
+                note(s, f"⚠️ {a['name']}: не пополнилось — {e}")
+                continue
+            money -= amt
+            a.pop("_topup_warned", None)
+            a["remaining"] = rest + amt
+            a["budget"] = round((a.get("budget") or 0) + amt, 2)
+            note(s, f"💰 {a['name']}: автопополнение +{amt:g} TON (бюджет класса {CLS.get(a.get('cls'), '')} — {want:g})")
+            await apply_daily(s, cl, aid)
+    if cfg(s, "topup") and rate and not cfg(s, "pack_autotop"):
         from .tonrate import roi
         good = []
         for aid, a in live(s, "pack"):
@@ -2011,7 +2046,7 @@ async def loop(bot: Bot) -> None:
                         from .ui import h
                         await bot.send_message(d["chat"], f"🤖 <b>Автопилот Ads · {h((p or {}).get('name', k))}</b>\n"
                                                + "\n".join(h(x) for x in lines[:30]), message_thread_id=d["thread"],
-                                               disable_notification=True)
+                                               disable_notification=not any(x.startswith("📦 Пачка") for x in lines))
                     except Exception:  # noqa: BLE001
                         pass
         except Exception:  # noqa: BLE001

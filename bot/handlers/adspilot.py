@@ -303,7 +303,17 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
             return await start_form(c, state, "ap_ptime", ctx={"pid": int(pid), "k": k, "what": v})
         if what == "n" and v == "own":
             return await start_form(c, state, "ap_psize", ctx={"pid": int(pid), "k": k})
-        if what == "n":
+        if what == "cb":  # экран бюджета одного класса
+            return await _class_budget(c, s, pid, k, v)
+        if what.startswith("cb_") and v == "own":
+            return await start_form(c, state, "ap_cbown", ctx={"pid": int(pid), "k": k, "c": what[3:]})
+        if what.startswith("cb_"):
+            s["cfg"][f"pack_budget_{what[3:]}"] = float(v) or None
+            P.note(s, f"📦 Бюджет пачек {P.CLS[what[3:]]}: " + (f"{float(v):g} TON" if float(v) else "как общий"))
+        elif what == "a":
+            s["cfg"]["pack_autotop"] = 0 if P.cfg(s, "pack_autotop") else 1
+            P.note(s, "🔄 Автопополнение пачек: " + ("вкл" if s["cfg"]["pack_autotop"] else "выкл"))
+        elif what == "n":
             s["cfg"]["pack_min"] = s["cfg"]["pack_size"] = int(v)
             P.note(s, f"📦 Пачка собирается из {v} ботов одного класса")
         elif what == "b":
@@ -312,16 +322,22 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
             await _set_daily(s, client(await prof(int(pid))), "pack", float(v))
         await P.save(k, s)
     b, d, n = P.cfg(s, "pack_budget"), P.cfg(s, "daily_pack"), int(P.cfg(s, "pack_min"))
-    await show(c, f"📦 <b>Пачка</b> — собирается, когда наберётся <b>{n}</b> проверенных ботов одного класса\n\n"
-                  f"Сейчас: <b>{b:g} TON</b>, в день — <b>{(f'{d:g}%' if d else 'без лимита')}</b>"
-                  + (f" (≈ {b * d / 100:g} TON)" if d else "") + "\n\n"
-                  "«1 — сам пополню»: пачка создаётся с минимумом, докидываешь сам — в кабинете Ads или кнопкой "
-                  "«💰 Пополнить» в карточке пачки. Бот увидит пополнение и пересчитает дневной лимит.\n"
-                  "Дневной лимит отдельной пачки — в её карточке «📅 Дневной лимит».",
-               kb([((("✅ " if b == x else "") + ("1 — сам пополню" if x == 1 else f"{x:g} TON")), f"ap:pbg:{pid}:{k}:b:{x}")
-                   for x in (1, 3, 5)],
-                  [((("✅ " if b == x else "") + f"{x:g} TON"), f"ap:pbg:{pid}:{k}:b:{x}") for x in (10, 20)]
-                  + [("✏️ Своё", f"ap:pbg:{pid}:{k}:b:own")],
+    auto = P.cfg(s, "pack_autotop")
+    per = {c_: P.class_budget(s, c_) for c_ in P.CLS}
+    await show(c, f"📦 <b>Пачка</b> — собирается, когда наберётся <b>{n}</b> проверенных ботов одного класса. "
+                  "Как соберётся — пришлю уведомление.\n\n"
+                  "Бюджет новой пачки по классам:\n"
+                  + "\n".join(f"{P.CLS[c_]} — <b>{v_:g} TON</b>" + ("" if s["cfg"].get(f"pack_budget_{c_}") else " (общий)")
+                               for c_, v_ in per.items())
+                  + f"\nВ день — <b>{(f'{d:g}%' if d else 'без лимита')}</b> от бюджета пачки.\n"
+                  f"🔄 Автопополнение: <b>{'вкл' if auto else 'выкл'}</b> — кончается бюджет (меньше 20%), докидываю до "
+                  "бюджета её класса.\n\n"
+                  "Не хватило денег при создании — дам сколько есть и доложу до бюджета класса, как появятся. "
+                  "Пополнить вручную — в кабинете Ads или «💰 Пополнить» в карточке пачки: бот увидит и пересчитает "
+                  "дневной лимит.",
+               kb([(f"{P.CLS[c_].split()[0]} {v_:g} TON", f"ap:pbg:{pid}:{k}:cb:{c_}") for c_, v_ in per.items()],
+                  [(f"Общий (по умолчанию): {b:g} TON", f"ap:pbg:{pid}:{k}:b:own"),
+                   (("✅ Автопополнение" if auto else "⬜ Автопополнение"), f"ap:pbg:{pid}:{k}:a:x")],
                   [((("✅ " if d == x else "") + (f"{x}%/день" if x else "без лимита")), f"ap:pbg:{pid}:{k}:d:{x}")
                    for x in (0, 20, 30)],
                   [((("✅ " if d == x else "") + f"{x}%/день"), f"ap:pbg:{pid}:{k}:d:{x}") for x in (40, 50)]
@@ -337,6 +353,33 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
                    (f"🔁 Перепроверка: {_dur(P.cfg(s, 'pack_recheck_h') * 60) if P.cfg(s, 'pack_recheck_h') else 'выкл'}",
                     f"ap:pbg:{pid}:{k}:t:rc")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+async def _class_budget(c, s: dict, pid, k, cl_: str):
+    cur = s["cfg"].get(f"pack_budget_{cl_}")
+    opts = [1, 3, 5, 10, 20]
+    await show(c, f"📦 <b>Бюджет новой пачки {P.CLS[cl_]}</b>\nСейчас: <b>{P.class_budget(s, cl_):g} TON</b>"
+                  + ("" if cur else " (общий)") + "\nС автопополнением — до этой же суммы, когда бюджет кончается.",
+               kb([((("✅ " if cur == x else "") + f"{x:g} TON"), f"ap:pbg:{pid}:{k}:cb_{cl_}:{x}") for x in opts[:3]],
+                  [((("✅ " if cur == x else "") + f"{x:g} TON"), f"ap:pbg:{pid}:{k}:cb_{cl_}:{x}") for x in opts[3:]]
+                  + [(("✅ " if cur and cur not in opts else "") + "✏️ Своё" + (f" ({cur:g})" if cur and cur not in opts else ""),
+                      f"ap:pbg:{pid}:{k}:cb_{cl_}:own")],
+                  [(("✅ " if not cur else "") + "Как общий", f"ap:pbg:{pid}:{k}:cb_{cl_}:0")],
+                  [("⬅️ Пачка", f"ap:pbg:{pid}:{k}")]))
+
+
+@form("ap_cbown", "📦 Бюджет класса", [Field("v", "Сколько TON на новую пачку этого класса? (от 1)", "num")])
+async def class_budget_own(event, values, ctx):
+    v = float(values["v"])
+    back = kb([("⬅️ Пачка", f"ap:pbg:{ctx['pid']}:{ctx['k']}")])
+    if v < P.MIN_BUDGET:
+        return await say(event, "❌ Минимум Telegram — 1 TON.", back)
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        s["cfg"][f"pack_budget_{ctx['c']}"] = v
+        P.note(s, f"📦 Бюджет пачек {P.CLS[ctx['c']]}: {v:g} TON")
+        await P.save(ctx["k"], s)
+    await say(event, f"✅ Пачки {P.CLS[ctx['c']]} — по {v:g} TON.", back)
 
 
 def _cls_text(s: dict) -> str:
