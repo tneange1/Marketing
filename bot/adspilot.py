@@ -2022,6 +2022,8 @@ async def loop(bot: Bot) -> None:
                         continue
                     try:
                         from .tgads import Cached, flood_left
+                        from .handlers.ads import load_gap
+                        await load_gap()
                         raw = client(await _prof_of(s, k))
                         if flood_left(raw.token) > 30:  # Telegram попросил подождать — вообще не стучимся
                             continue

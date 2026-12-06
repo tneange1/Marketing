@@ -91,9 +91,37 @@ async def ads_home(c: CallbackQuery, state: FSMContext):
                 note=None if profiles else "Добавь профиль: API-токен берётся на ads.telegram.org → меню аккаунта → "
                                           "Ads API → Copy Token. Для каждого Telegram-аккаунта / организации — свой профиль.")
     btns = [[(f"👤 {p.name}", f"ads:p:{p.id}")] for p in profiles]
-    btns.append([("➕ Добавить профиль", "ads:new", "success")])
+    from .. import tgads as _t
+    await load_gap()
+    btns.append([("➕ Добавить профиль", "ads:new", "success"), (f"⏱ Пауза API: {_t.MIN_GAP:g} с", "ads:gap")])
     btns.append([("⬅️ Меню", "menu")])
     await show(c, "", kb(*btns), card=card)
+
+
+GAPS = [0.5, 1, 2, 3, 5]
+
+
+async def load_gap() -> None:
+    """Пауза между запросами к Telegram Ads (сек) — из настроек; общая для всех профилей."""
+    from .. import tgads as _t
+    try:
+        _t.MIN_GAP = float(await db.setting("ads_gap") or _t.MIN_GAP)
+    except ValueError:
+        pass
+
+
+@router.callback_query(F.data.startswith("ads:gap"))
+async def ads_gap(c: CallbackQuery):
+    from .. import tgads as _t
+    if c.data.startswith("ads:gap:"):
+        await db.set_setting("ads_gap", c.data.split(":")[2])
+    await load_gap()
+    await show(c, "⏱ <b>Пауза между запросами к Telegram Ads</b>\n\n"
+                  "Если Telegram отвечает <code>FLOOD_WAIT</code> — запросов слишком много, увеличь паузу. "
+                  "Больше пауза — бот медленнее (подбор цены у сотни разведок растягивается), но без банов.\n"
+                  f"Сейчас: <b>{_t.MIN_GAP:g} с</b> (≈ {int(60 / _t.MIN_GAP)} запросов в минуту).",
+               kb([((("✅ " if abs(_t.MIN_GAP - x) < 1e-9 else "") + f"{x:g} с"), f"ads:gap:{x}") for x in GAPS],
+                  [("⬅️ Telegram Ads", "ads")]))
 
 
 @router.callback_query(F.data == "ads:new")

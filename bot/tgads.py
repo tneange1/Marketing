@@ -42,7 +42,7 @@ def money(v, cur: str | None) -> str:
 
 
 FLOOD_UNTIL: dict[str, float] = {}
-MIN_GAP = 0.35  # сек между запросами одного токена (~170 в минуту)
+MIN_GAP = 1.0  # сек между запросами одного токена (меняется в 📣 Telegram Ads → ⏱ Пауза API)
 _LAST: dict[str, float] = {}
 _LOCKS: dict = {}  # токен → до какого времени Telegram просит не ходить в API
 
