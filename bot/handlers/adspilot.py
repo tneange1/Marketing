@@ -118,6 +118,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
          ((f"🌊 Волна: {P.cfg(s, 'wave_size'):g} ботов" if P.cfg(s, "wave_size") else "🌊 Волна: на все деньги"),
           f"ap:ws:{i}")],
         [("📊 Пачки", f"ap:pk:{i}"), ("🔬 Разведка", f"ap:ads:{i}")],
+        [("💲 Цены ботов", f"ap:prc:{i}")],
         [("✍️ Тексты", f"ap:tx:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
         [("📅 Разведка в день: " + (f"{P.cfg(s, 'daily_scout_ton'):g} TON" if P.cfg(s, "daily_scout_ton") else
                                     f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
@@ -1448,3 +1449,105 @@ async def text_rules_done(event, values, ctx):
     await adtexts.load_rules()
     await say(event, f"✅ Правил: {len(cur)}. Тексты с этими словами выключатся при следующей проверке.",
               kb([("🚫 Правила текстов", f"ap:tr:{ctx['pid']}:{ctx['k']}"), ("⬅️ Тексты", f"ap:tx:{ctx['pid']}:{ctx['k']}")]))
+
+
+# ---------- 💲 цены ботов: кто сколько «ест», ручная сборка пачки
+def _price_line(s: dict, price: float, us: list[str]) -> str:
+    free = [u for u in us if not s["bots"][u].get("pack")]
+    packed = [u for u in us if s["bots"][u].get("pack")]
+    cls = P.CLS[P._cls_by_found(s, price)].split()[0]
+    out = f"{cls} <b>CPM {price:.2f}</b> — {len(us)}"
+    if free:
+        out += "\n   ⏳ " + ", ".join("@" + h(u) for u in free[:12]) + (f" и ещё {len(free) - 12}" if len(free) > 12 else "")
+    if packed:
+        out += f"\n   📦 в пачках: {len(packed)}"
+    return out
+
+
+@router.callback_query(F.data.startswith("ap:prc:"))
+async def prices(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 4 and parts[4] == "csv":
+        import csv
+        import io
+        from aiogram.types import BufferedInputFile
+        buf = io.StringIO()
+        w = csv.writer(buf, delimiter=";")
+        w.writerow(["бот", "цена CPM", "класс", "статус", "показы", "клики", "траты TON", "регистрации"])
+        for u, b in sorted(s["bots"].items(), key=lambda x: (x[1].get("found") or 99, x[0])):
+            st_ = ("в пачке " + s["ads"].get(b["pack"], {}).get("name", "") if b.get("pack") else
+                   "холд" if b.get("cool_until") else "выбыл" if b.get("bad", 0) >= 2 else
+                   "ждёт пачку" if b.get("cls") else "в разведке" if b.get("scout") else "")
+            w.writerow(["@" + u, b.get("found") or "", P.CLS.get(b.get("cls"), ""), st_, b.get("views") or "",
+                        b.get("clicks") or "", b.get("spent") or "", b.get("regs") or ""])
+        await c.message.answer_document(BufferedInputFile(buf.getvalue().encode("utf-8-sig"), filename=f"bots-prices-{k}.csv"),
+                                        caption="💲 Цены ботов (открывается в Excel / Google Таблицах)")
+        return await c.answer()
+    page = int(parts[4]) if len(parts) > 4 else 0
+    groups = P.price_groups(s)
+    per = 12
+    chunk = groups[page * per:(page + 1) * per]
+    rows = [[(f"📦 {pr:.2f} × {sum(1 for u in us if not s['bots'][u].get('pack'))}", f"ap:prm:{pid}:{k}:{pr}")
+             for pr, us in chunk[j:j + 3] if sum(1 for u in us if not s["bots"][u].get("pack")) >= 2]
+            for j in range(0, len(chunk), 3)]
+    rows = [r for r in rows if r]
+    nav = ([("◀️", f"ap:prc:{pid}:{k}:{page - 1}")] if page else []) + \
+          ([("▶️", f"ap:prc:{pid}:{k}:{page + 1}")] if len(groups) > (page + 1) * per else [])
+    if nav:
+        rows.append(nav)
+    rows.append([("📦 Из диапазона цен", f"ap:prr:{pid}:{k}"), ("📄 Таблица CSV", f"ap:prc:{pid}:{k}:csv")])
+    rows.append([("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
+    total = sum(len(us) for _, us in groups)
+    await show(c, f"💲 <b>Цены ботов</b> — CPM, при которой у бота пошли показы (шаг 0.05). Ботов с ценой: {total}\n"
+                  "⏳ — ждут пачку, 📦 — уже в пачках. Кнопка «📦 цена × N» — собрать пачку из ждущих с этой ценой; "
+                  "«Из диапазона» — например 1.10–1.20 вместе.\n\n"
+                  + ("\n".join(_price_line(s, pr, us) for pr, us in chunk) or "Пока ни у одного бота цена не найдена."),
+               kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:prm:"))
+@locked
+async def price_pack(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    lo = hi = float(parts[4])
+    if len(parts) > 5 and parts[5] not in ("y",):
+        hi = float(parts[5])
+    yes = parts[-1] == "y"
+    s = await P.load(k)
+    us = [u for pr, g in P.price_groups(s) if lo - 1e-9 <= pr <= hi + 1e-9 for u in g if not s["bots"][u].get("pack")]
+    rng = f"{lo:.2f}" if lo == hi else f"{lo:.2f}–{hi:.2f}"
+    base = f"ap:prm:{pid}:{k}:{lo}" + (f":{hi}" if hi != lo else "")
+    if not yes:
+        if len(us) < 2:
+            return await show(c, f"При CPM {rng} свободных ботов меньше двух.", kb([("⬅️ Цены", f"ap:prc:{pid}:{k}")]))
+        cpm = max(float(s["bots"][u]["found"]) for u in us)
+        cl_ = P._cls_by_found(s, cpm)
+        return await show(c, f"📦 <b>Собрать пачку: CPM {rng}</b>\n\n{len(us)} ботов: " + ", ".join("@" + h(u) for u in us[:40])
+                             + f"\n\nКласс {P.CLS[cl_]}, цена пачки {cpm:g} (по самому дорогому), бюджет "
+                             f"{P.class_budget(s, cl_):g} TON, своя кампания в Bedolaga.",
+                          kb([("📦 Собрать", base + ":y", "primary")], [("⬅️ Цены", f"ap:prc:{pid}:{k}")]))
+    await c.answer("Собираю…")
+    msg = await P.make_pack(s, client(await prof(int(pid))), us)
+    await P.save(k, s)
+    await show(c, msg, kb([("📊 Пачки", f"ap:pk:{pid}:{k}"), ("💲 Цены", f"ap:prc:{pid}:{k}")]))
+
+
+@router.callback_query(F.data.startswith("ap:prr:"))
+async def price_range(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await start_form(c, state, "ap_prr", ctx={"pid": pid, "k": k})
+
+
+@form("ap_prr", "📦 Пачка из диапазона", [Field("r", "Диапазон цен CPM, например <code>1.1-1.2</code>:")])
+async def price_range_done(event, values, ctx):
+    import re as _re
+    m = _re.match(r"\s*([\d.,]+)\s*[-–—]\s*([\d.,]+)", values["r"])
+    back = kb([("⬅️ Цены", f"ap:prc:{ctx['pid']}:{ctx['k']}")])
+    if not m:
+        return await say(event, "❌ Пример: <code>1.1-1.2</code>", back)
+    lo, hi = sorted(float(x.replace(",", ".")) for x in m.groups())
+    await say(event, f"Диапазон {lo:.2f}–{hi:.2f}:", kb([("➡️ Показать ботов", f"ap:prm:{ctx['pid']}:{ctx['k']}:{lo}:{hi}")],
+                                                       [("⬅️ Цены", f"ap:prc:{ctx['pid']}:{ctx['k']}")]))

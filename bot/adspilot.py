@@ -2152,3 +2152,46 @@ def reset_stats(s: dict) -> str:
     s["hist"], s["log"] = {}, []
     note(s, "📉 Статистика обнулена — считаю заново")
     return "📉 Статистика обнулена: объявления, пачки и найденные цены на месте, цифры — с нуля."
+
+
+# ------------------------------------------------------------------ 💲 цены ботов и ручная сборка пачки
+def price_groups(s: dict, step: float = 0.05) -> list[tuple[float, list[str]]]:
+    """Боты по найденной цене (CPM, при которой пошли показы), округлённой до step: [(цена, [боты])], дешёвые сверху."""
+    g: dict[float, list[str]] = {}
+    for u, b in s["bots"].items():
+        if b.get("found") and not b.get("removed") and b.get("bad", 0) < 2:
+            g.setdefault(round(round(float(b["found"]) / step) * step, 2), []).append(u)
+    return sorted(g.items())
+
+
+async def make_pack(s: dict, cl, bots: list[str], cpm: float | None = None) -> str:
+    """Собрать пачку вручную из выбранных ботов (обычно — одной цены). Класс — по цене, бюджет — по классу."""
+    bots = [u for u in bots if not s["bots"].get(u, {}).get("pack")]
+    if len(bots) < 2:
+        return "Свободных ботов (не в пачке) меньше двух — собирать нечего."
+    cpm = max(MIN_CPM, round(cpm or max(float(s["bots"][u].get("found") or MIN_CPM) for u in bots), 2))
+    c = _cls_by_found(s, cpm)
+    nums = [int(m_.group(1)) for a in s["ads"].values() if a["kind"] == "pack"
+            for m_ in [re.search(r"#(\d+)", a.get("name") or "")]
+            if m_ and (a.get("cls") == c or (a.get("name") or "").startswith(CLS[c]))]
+    n = max(nums, default=0) + 1
+    want = class_budget(s, c)
+    try:
+        money = float((await cl.me()).get("remaining_budget") or 0)
+    except Exception:  # noqa: BLE001
+        money = 0.0
+    pb = want if money >= want else (math.floor(money * 100) / 100 if money >= MIN_BUDGET else 0)
+    aid = await _create(s, cl, f"{CLS[c]} #{n}", bots, cpm, pb, "pack", best_text(s, c), s.get("uname"))
+    if not aid:
+        return "❌ Пачку не создал — причина в логе."
+    s["ads"][aid].update({"cls": c, "want": want, "ladder": True, "found": cpm, "manual": True})
+    for u in bots:
+        b = s["bots"].setdefault(u, {})
+        b["pack"], b["cls"] = aid, c
+        sc = b.get("scout")
+        if sc and s["ads"].get(sc, {}).get("state") == "live":
+            await retire(s, cl, sc, "бот переехал в пачку")
+    note(s, f"📦 Пачка {CLS[c]} #{n} (собрана вручную): {len(bots)} ботов, CPM {cpm:g}, бюджет {pb:g}"
+            + (f" из {want:g}" if pb < want else "") + " — " + ", ".join("@" + u for u in bots))
+    return f"📦 Собрал {CLS[c]} #{n}: {len(bots)} ботов, CPM {cpm:g}, бюджет {pb:g} TON" + \
+        (f" (доложу до {want:g}, как появятся деньги)" if pb < want else "")
